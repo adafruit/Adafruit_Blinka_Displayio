@@ -51,6 +51,27 @@ To install in a virtual environment in your current project:
     source .env/bin/activate
     pip3 install adafruit-blinka-displayio
 
+Using multiple displays
+=======================
+
+Call ``displayio.release_displays()`` before setting up the displays. Blinka
+Displayio has no fixed limit on the number of displays or display buses.
+The default splash can belong to one display at a time. Assign each display
+its own root group.
+
+Use separate bitmap and palette objects for content that changes on each
+display. A refresh can consume the pending updates on a shared bitmap or
+palette before the other display redraws.
+
+When ``BusDisplay`` instances share a hardware bus, initialize each one with
+``auto_refresh=False``. After setup, either enable automatic refresh and let
+the background worker refresh the displays, or leave automatic refresh off
+for every display on the bus and call ``refresh()`` on them one at a time.
+
+Use a separate hardware bus for e-paper displays when running multiple
+displays. E-paper refresh completion can send commands in the background
+while another display is using the bus.
+
 Contributing
 ============
 
