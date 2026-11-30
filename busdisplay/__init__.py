@@ -481,26 +481,27 @@ class BusDisplay:
             elif self._backlight_type == BACKLIGHT_IN_OUT:
                 self._backlight.value = value > 0.99
             elif self._brightness_command is not None:
-                okay = self._core.begin_transaction()
-                if okay:
-                    try:
-                        if self._core.data_as_commands:
-                            self._core.send(
-                                DISPLAY_COMMAND,
-                                CHIP_SELECT_TOGGLE_EVERY_BYTE,
-                                bytes([self._brightness_command, round(0xFF * value)]),
-                            )
-                        else:
-                            self._core.send(
-                                DISPLAY_COMMAND,
-                                CHIP_SELECT_TOGGLE_EVERY_BYTE,
-                                bytes([self._brightness_command]),
-                            )
-                            self._core.send(
-                                DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, round(value * 255)
-                            )
-                    finally:
-                        self._core.end_transaction()
+                if not self._core.begin_transaction():
+                    self._brightness = value
+                    return
+                try:
+                    if self._core.data_as_commands:
+                        self._core.send(
+                            DISPLAY_COMMAND,
+                            CHIP_SELECT_TOGGLE_EVERY_BYTE,
+                            bytes([self._brightness_command, round(0xFF * value)]),
+                        )
+                    else:
+                        self._core.send(
+                            DISPLAY_COMMAND,
+                            CHIP_SELECT_TOGGLE_EVERY_BYTE,
+                            bytes([self._brightness_command]),
+                        )
+                        self._core.send(
+                            DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, round(value * 255)
+                        )
+                finally:
+                    self._core.end_transaction()
             self._brightness = value
         else:
             raise ValueError("Brightness must be between 0.0 and 1.0")
