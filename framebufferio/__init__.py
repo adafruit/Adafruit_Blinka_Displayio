@@ -519,15 +519,21 @@ class FramebufferDisplay:
         if value % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
         value %= 360
-        transposed = self._core.rotation in (90, 270)
-        will_transposed = value in (90, 270)
-        if transposed != will_transposed:
-            self._core.width, self._core.height = self._core.height, self._core.width
-        self._core.set_rotation(value)
-        if self._core.current_group is not None:
-            self._core.current_group._update_transform(  # pylint: disable=protected-access
-                self._core.transform
-            )
+        # Not while a frame is drawn, which would size its dirty rows with the
+        # new dimensions and draw the area of the old rotation
+        with self._locked():
+            transposed = self._core.rotation in (90, 270)
+            will_transposed = value in (90, 270)
+            if transposed != will_transposed:
+                self._core.width, self._core.height = (
+                    self._core.height,
+                    self._core.width,
+                )
+            self._core.set_rotation(value)
+            if self._core.current_group is not None:
+                self._core.current_group._update_transform(  # pylint: disable=protected-access
+                    self._core.transform
+                )
 
     @property
     def framebuffer(self):
