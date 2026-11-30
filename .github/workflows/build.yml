@@ -49,6 +49,8 @@ jobs:
     - name: Pre-commit hooks
       run: |
         pre-commit run --all-files
+    - name: Run tests
+      run: python -m unittest discover -s tests
     - name: Build docs
       working-directory: docs
       run: sphinx-build -E -W -b html . _build/html
