@@ -489,7 +489,9 @@ class BusDisplay:
                             bytes([self._brightness_command]),
                         )
                         self._core.send(
-                            DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, round(value * 255)
+                            DISPLAY_DATA,
+                            CHIP_SELECT_UNTOUCHED,
+                            bytes([round(value * 255)]),
                         )
                     self._core.end_transaction()
             self._brightness = value
