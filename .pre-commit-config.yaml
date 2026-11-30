@@ -24,6 +24,12 @@ repos:
         name: pylint (library code)
         types: [python]
         exclude: "^(docs/|examples/|tests/|setup.py$)"
+    -   id: pylint
+        alias: pylint_tests
+        name: pylint (tests code)
+        files: "^tests/"
+        types: [python]
+        args: [--disable=missing-docstring]
 -   repo: local
     hooks:
     -   id: pylint_examples
@@ -31,10 +37,4 @@ repos:
         description: Run pylint rules on "examples/*.py" files
         entry: /usr/bin/env bash -c
         args: ['([[ ! -d "examples" ]] || for example in $(find . -path "./examples/*.py"); do pylint --disable=missing-docstring,invalid-name $example; done)']
-        language: system
-    -   id: pylint_tests
-        name: pylint (tests code)
-        description: Run pylint rules on "tests/*.py" files
-        entry: /usr/bin/env bash -c
-        args: ['([[ ! -d "tests" ]] || for test in $(find . -path "./tests/*.py"); do pylint --disable=missing-docstring $test; done)']
         language: system
