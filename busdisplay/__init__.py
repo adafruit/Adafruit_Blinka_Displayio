@@ -169,10 +169,14 @@ class BusDisplay:
             data_size = init_sequence[i + 1]
             delay = (data_size & DELAY) != 0
             data_size &= ~DELAY
-            if not self._core.begin_transaction():
-                raise RuntimeError(
-                    "Could not acquire the display bus during initialization"
-                )
+            deadline = time.monotonic() + 1.0
+            while not self._core.begin_transaction():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "Could not acquire the display bus during initialization"
+                    )
+                time.sleep(min(0.01, remaining))
 
             try:
                 if self._core.data_as_commands:

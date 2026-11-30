@@ -89,17 +89,52 @@ class MultiDisplayTests(unittest.TestCase):
         self.assertEqual(self.displayio.displays, [])
         self.assertEqual(self.displayio.display_buses, [])
 
-    def test_lcd_init_rejects_busy_bus(self):
+    def test_lcd_init_retries_busy_bus(self):
         i2c = FakeI2C()
         bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
         self.assertTrue(i2c.try_lock())
+
+        def release_during_retry(_delay):
+            if i2c.locked:
+                self.assertEqual(i2c.writes, [])
+                i2c.unlock()
+
+        with patch.object(
+            self.busdisplay.time, "sleep", side_effect=release_during_retry
+        ):
+            lcd = self.make_lcd(bus, b"\x21\x01\x05")
+        self.assertEqual(i2c.writes, [(0x3C, b"\x80\x21"), (0x3C, b"\x40\x05")])
+        self.assertFalse(i2c.locked)
+        self.assertEqual(self.displayio.displays, [lcd])
+
+    def test_lcd_init_times_out(self):
+        i2c = FakeI2C()
+        bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
+        elapsed = 0.0
+
+        def advance_clock(delay):
+            nonlocal elapsed
+            self.assertGreater(delay, 0)
+            elapsed += delay
+            self.assertLessEqual(elapsed, 1.0)
+
+        self.assertTrue(i2c.try_lock())
         try:
-            with self.assertRaisesRegex(RuntimeError, "Could not acquire"):
+            with (
+                patch.object(
+                    self.busdisplay.time, "monotonic", side_effect=lambda: elapsed
+                ),
+                patch.object(self.busdisplay.time, "sleep", side_effect=advance_clock),
+                self.assertRaisesRegex(RuntimeError, "Could not acquire"),
+            ):
                 self.make_lcd(bus, b"\x21\x00")
+            self.assertAlmostEqual(elapsed, 1.0)
+            self.assertTrue(i2c.locked)
             self.assertEqual(i2c.writes, [])
             self.assertEqual(self.displayio.displays, [])
         finally:
-            i2c.unlock()
+            if i2c.locked:
+                i2c.unlock()
 
     def test_failed_bus_not_registered(self):
         i2c = FakeI2C()
