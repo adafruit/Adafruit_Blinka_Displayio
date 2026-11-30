@@ -169,28 +169,38 @@ class BusDisplay:
             data_size = init_sequence[i + 1]
             delay = (data_size & DELAY) != 0
             data_size &= ~DELAY
-            while self._core.begin_transaction():
-                pass
+            deadline = time.monotonic() + 1.0
+            while not self._core.begin_transaction():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        "Could not acquire the display bus during initialization"
+                    )
+                time.sleep(min(0.01, remaining))
 
-            if self._core.data_as_commands:
-                full_command = bytearray(data_size + 1)
-                full_command[0] = command
-                full_command[1:] = init_sequence[i + 2 : i + 2 + data_size]
-                self._core.send(
-                    DISPLAY_COMMAND,
-                    CHIP_SELECT_TOGGLE_EVERY_BYTE,
-                    full_command,
-                )
-            else:
-                self._core.send(
-                    DISPLAY_COMMAND, CHIP_SELECT_TOGGLE_EVERY_BYTE, bytes([command])
-                )
-                self._core.send(
-                    DISPLAY_DATA,
-                    CHIP_SELECT_UNTOUCHED,
-                    init_sequence[i + 2 : i + 2 + data_size],
-                )
-            self._core.end_transaction()
+            try:
+                if self._core.data_as_commands:
+                    full_command = bytearray(data_size + 1)
+                    full_command[0] = command
+                    full_command[1:] = init_sequence[i + 2 : i + 2 + data_size]
+                    self._core.send(
+                        DISPLAY_COMMAND,
+                        CHIP_SELECT_TOGGLE_EVERY_BYTE,
+                        full_command,
+                    )
+                else:
+                    self._core.send(
+                        DISPLAY_COMMAND,
+                        CHIP_SELECT_TOGGLE_EVERY_BYTE,
+                        bytes([command]),
+                    )
+                    self._core.send(
+                        DISPLAY_DATA,
+                        CHIP_SELECT_UNTOUCHED,
+                        init_sequence[i + 2 : i + 2 + data_size],
+                    )
+            finally:
+                self._core.end_transaction()
             delay_time_ms = 10
             if delay:
                 data_size += 1
@@ -225,14 +235,11 @@ class BusDisplay:
             self._set_root_group(circuitpython_splash)
         self.auto_refresh = auto_refresh
 
-    def __new__(cls, *args, **kwargs):
         from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
             allocate_display,
         )
 
-        display_instance = super().__new__(cls)
-        allocate_display(display_instance)
-        return display_instance
+        allocate_display(self)
 
     def _send_pixels(self, pixels):
         if not self._core.data_as_commands:
@@ -474,8 +481,10 @@ class BusDisplay:
             elif self._backlight_type == BACKLIGHT_IN_OUT:
                 self._backlight.value = value > 0.99
             elif self._brightness_command is not None:
-                okay = self._core.begin_transaction()
-                if okay:
+                if not self._core.begin_transaction():
+                    self._brightness = value
+                    return
+                try:
                     if self._core.data_as_commands:
                         self._core.send(
                             DISPLAY_COMMAND,
@@ -493,6 +502,7 @@ class BusDisplay:
                             CHIP_SELECT_UNTOUCHED,
                             bytes([round(value * 255)]),
                         )
+                finally:
                     self._core.end_transaction()
             self._brightness = value
         else:

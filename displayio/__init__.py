@@ -27,7 +27,6 @@ from ._group import Group
 from ._ondiskbitmap import OnDiskBitmap
 from ._palette import Palette
 from ._tilegrid import TileGrid
-from ._constants import CIRCUITPY_DISPLAY_LIMIT
 
 
 __version__ = "0.0.0+auto.0"
@@ -70,18 +69,12 @@ def allocate_display(
         "framebufferio.FramebufferDisplay",
     ]
 ) -> None:
-    """Add a display to the displays pool and return the new display"""
-    if len(displays) >= CIRCUITPY_DISPLAY_LIMIT:
-        raise RuntimeError("Too many displays")
+    """Register a display for background refresh and release."""
     displays.append(new_display)
 
 
 def allocate_display_bus(new_display_bus: "busdisplay._displaybus._DisplayBus") -> None:
-    """Add a display bus to the display_buses pool and return the new display bus"""
-    if len(display_buses) >= CIRCUITPY_DISPLAY_LIMIT:
-        raise RuntimeError(
-            "Too many display busses; forgot displayio.release_displays() ?"
-        )
+    """Register a display bus for release."""
     display_buses.append(new_display_bus)
 
 

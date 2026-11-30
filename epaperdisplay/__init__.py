@@ -238,16 +238,14 @@ class EPaperDisplay:
         if highlight_color == 0x00 and write_color_ram_command != NO_COMMAND:
             """TODO: Clear"""
 
-        self._set_root_group(circuitpython_splash)
+        if not circuitpython_splash._in_group:  # pylint: disable=protected-access
+            self._set_root_group(circuitpython_splash)
 
-    def __new__(cls, *args, **kwargs):
         from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
             allocate_display,
         )
 
-        display_instance = super().__new__(cls)
-        allocate_display(display_instance)
-        return display_instance
+        allocate_display(self)
 
     @staticmethod
     def show(_group: Group) -> None:  # pylint: disable=missing-function-docstring
@@ -341,7 +339,7 @@ class EPaperDisplay:
             else:
                 refresh_done = (
                     time.monotonic() * 1000 - self._core.last_refresh
-                    > self._refresh_time
+                    > self._refresh_time_ms
                 )
 
             if refresh_done:

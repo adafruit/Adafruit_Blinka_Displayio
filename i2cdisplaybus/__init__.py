@@ -55,14 +55,11 @@ class I2CDisplayBus:
         self._i2c = i2c_bus
         self._dev_addr = device_address
 
-    def __new__(cls, *args, **kwargs):
         from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
             allocate_display_bus,
         )
 
-        display_bus_instance = super().__new__(cls)
-        allocate_display_bus(display_bus_instance)
-        return display_bus_instance
+        allocate_display_bus(self)
 
     def deinit(self) -> None:
         """Release the I2C bus and reset pin."""
