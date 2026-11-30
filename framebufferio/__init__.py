@@ -186,35 +186,40 @@ class FramebufferDisplay:
             raise ValueError("The row stride is shorter than a row")
 
         self._bufinfo = None
-        self._get_bufinfo()
-        framebuffer_size = (
-            self._first_pixel_offset
-            + self._row_stride * (height - 1)
-            + width * depth // 8
-        )
-        if self._bufinfo is None or len(self._bufinfo) < framebuffer_size:
-            raise ValueError("framebuffer is too small")
-
-        self._first_manual_refresh = not auto_refresh
-
-        self._native_frames_per_second = _get(
-            framebuffer, "_get_native_frames_per_second", 60
-        )
-        self._native_ms_per_frame = 1000 // self._native_frames_per_second
-        self._last_refresh_call = 0
-
-        if rotation != 0:
-            self.rotation = rotation
-
-        if not circuitpython_splash._in_group:  # pylint: disable=protected-access
-            self._set_root_group(circuitpython_splash)
-
-        # Registered once it is set up: the display thread and release_displays()
-        # only ever see complete displays
+        # From here on a failure gives the framebuffer's memory back, so that
+        # the caller can close it (an mmap with an exported view cannot be
+        # closed), and the root group this display may have taken
         try:
+            self._get_bufinfo()
+            framebuffer_size = (
+                self._first_pixel_offset
+                + self._row_stride * (height - 1)
+                + width * depth // 8
+            )
+            if self._bufinfo is None or len(self._bufinfo) < framebuffer_size:
+                raise ValueError("framebuffer is too small")
+
+            self._first_manual_refresh = not auto_refresh
+
+            self._native_frames_per_second = _get(
+                framebuffer, "_get_native_frames_per_second", 60
+            )
+            self._native_ms_per_frame = 1000 // self._native_frames_per_second
+            self._last_refresh_call = 0
+
+            if rotation != 0:
+                self.rotation = rotation
+
+            # pylint: disable-next=protected-access
+            if not circuitpython_splash._in_group:
+                self._set_root_group(circuitpython_splash)
+
+            # Registered once it is set up: the display thread and
+            # release_displays() only ever see complete displays
             allocate_display(self)
         except BaseException:
             self._core.release_display_core()
+            self._release_bufinfo()
             raise
         self.auto_refresh = auto_refresh
 
