@@ -9,12 +9,34 @@ import math
 import operator
 import struct
 from collections import deque
+from functools import wraps
 from typing import Optional, Tuple, BinaryIO
 import circuitpython_typing
 from displayio import Bitmap, Colorspace
 
 
+def _legacy_keywords(**aliases):
+    """Accept former Blinka spellings without hiding the public signature."""
+
+    def decorate(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            for old, new in aliases.items():
+                if old in kwargs:
+                    if new in kwargs:
+                        raise TypeError(
+                            f"{function.__name__}() got multiple values for argument {new!r}"
+                        )
+                    kwargs[new] = kwargs.pop(old)
+            return function(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
 # pylint: disable=invalid-name, too-many-arguments, too-many-locals, too-many-branches, too-many-statements
+# pylint: disable=too-many-lines
 def fill_region(dest_bitmap: Bitmap, x1: int, y1: int, x2: int, y2: int, value: int):
     """Draws the color value into the destination bitmap within the
     rectangular region bounded by (x1,y1) and (x2,y2), exclusive.
@@ -164,11 +186,11 @@ def blit(
     source_bitmap: Bitmap,
     x: int,
     y: int,
-    *,
     x1: int = 0,
     y1: int = 0,
     x2: Optional[int] = None,
     y2: Optional[int] = None,
+    *,
     skip_source_index: Optional[int] = None,
     skip_dest_index: Optional[int] = None,
 ):
@@ -498,13 +520,14 @@ def arrayblit(
                 bitmap[x, y] = value
 
 
+@_legacy_keywords(swap_bytes="swap_bytes_in_element")
 def readinto(
     bitmap: Bitmap,
     file: BinaryIO,
     bits_per_pixel: int,
     element_size: int = 1,
     reverse_pixels_in_element: bool = False,
-    swap_bytes: bool = False,
+    swap_bytes_in_element: bool = False,
     reverse_rows: bool = False,
 ):
     """Reads from a binary file into a bitmap.
@@ -553,7 +576,7 @@ def readinto(
         # Convert the raw bytes into the appropriate type array for processing
         rowdata = bytearray(row_bytes)
 
-        if swap_bytes:
+        if swap_bytes_in_element:
             if element_size == 2:
                 rowdata = bytearray(
                     b"".join(
@@ -615,13 +638,20 @@ class BlendMode:
     Screen = "bitmaptools.BlendMode.Screen"
 
 
+@_legacy_keywords(
+    dest="dest_bitmap",
+    source1="source_bitmap_1",
+    source2="source_bitmap_2",
+    factor1="factor_1",
+    factor2="factor_2",
+)
 def alphablend(
-    dest: Bitmap,
-    source1: Bitmap,
-    source2: Bitmap,
+    dest_bitmap: Bitmap,
+    source_bitmap_1: Bitmap,
+    source_bitmap_2: Bitmap,
     colorspace: Colorspace,
-    factor1: float = 0.5,
-    factor2: Optional[float] = None,
+    factor_1: Optional[float] = None,
+    factor_2: Optional[float] = None,
     blendmode: BlendMode = BlendMode.Normal,
     skip_source1_index: Optional[int] = None,
     skip_source2_index: Optional[int] = None,
@@ -634,9 +664,9 @@ def alphablend(
     :param bitmap dest_bitmap: Destination bitmap that will be written into
     :param bitmap source_bitmap_1: The first source bitmap
     :param bitmap source_bitmap_2: The second source bitmap
-    :param float factor1: The proportion of bitmap 1 to mix in
-    :param float factor2: The proportion of bitmap 2 to mix in.
-      If specified as `None`, ``1-factor1`` is used.  Usually the proportions should sum to 1.
+    :param float factor_1: The proportion of bitmap 1 to mix in. Defaults to 0.5.
+    :param float factor_2: The proportion of bitmap 2 to mix in.
+      If specified as `None`, ``1 - factor_1`` is used.
     :param displayio.Colorspace colorspace: The colorspace of the bitmaps.
       They must all have the same colorspace.  Only the following colorspaces are permitted:
       ``L8``, ``RGB565``, ``RGB565_SWAPPED``, ``BGR565`` and ``BGR565_SWAPPED``.
@@ -652,12 +682,18 @@ def alphablend(
     def clamp(val, minval, maxval):
         return max(minval, min(maxval, val))
 
-    ifactor1 = int(factor1 * 256)
-    ifactor2 = int(factor2 * 256)
+    if factor_1 is None:
+        factor_1 = 0.5
+    if factor_2 is None:
+        factor_2 = 1 - factor_1
+    ifactor1 = int(factor_1 * 256)
+    ifactor2 = int(factor_2 * 256)
 
+    dest = dest_bitmap
+    source1, source2 = source_bitmap_1, source_bitmap_2
     width, height = dest.width, dest.height
 
-    if colorspace == "L8":
+    if colorspace in (Colorspace.L8, "L8"):
         for y in range(height):
             for x in range(width):
                 sp1 = source1[x, y]
@@ -686,7 +722,12 @@ def alphablend(
                 dest[x, y] = clamp(pixel, 0, 255)
 
     else:
-        swap = colorspace in ("RGB565_SWAPPED", "BGR565_SWAPPED")
+        swap = colorspace in (
+            Colorspace.RGB565_SWAPPED,
+            Colorspace.BGR565_SWAPPED,
+            "RGB565_SWAPPED",
+            "BGR565_SWAPPED",
+        )
         r_mask = 0xF800
         g_mask = 0x07E0
         b_mask = 0x001F
@@ -784,22 +825,28 @@ class DitherAlgorithm:
     algorithm_map = {Atkinson: atkinson, FloydStenberg: floyd_stenberg}
 
 
-def dither(dest_bitmap, source_bitmap, colorspace, algorithm=DitherAlgorithm.Atkinson):
+@_legacy_keywords(colorspace="source_colorspace")
+def dither(
+    dest_bitmap, source_bitmap, source_colorspace, algorithm=DitherAlgorithm.Atkinson
+):
     """Convert the input image into a 2-level output image using the given dither algorithm.
 
     :param bitmap dest_bitmap: Destination bitmap.  It must have
       a value_count of 2 or 65536.  The stored values are 0 and the maximum pixel value.
     :param bitmap source_bitmap: Source bitmap that contains the
       graphical region to be dithered.  It must have a value_count of 65536.
-    :param colorspace: The colorspace of the image.  The supported colorspaces
+    :param source_colorspace: The colorspace of the image. The supported colorspaces
       are ``RGB565``, ``BGR565``, ``RGB565_SWAPPED``, and ``BGR565_SWAPPED``
     :param algorithm: The dither algorithm to use, one of the `DitherAlgorithm` values.
     """
     SWAP_BYTES = 1 << 0
     SWAP_RB = 1 << 1
     height, width = dest_bitmap.width, dest_bitmap.height
-    swap_bytes = colorspace in (Colorspace.RGB565_SWAPPED, Colorspace.BGR565_SWAPPED)
-    swap_rb = colorspace in (Colorspace.BGR565, Colorspace.BGR565_SWAPPED)
+    swap_bytes = source_colorspace in (
+        Colorspace.RGB565_SWAPPED,
+        Colorspace.BGR565_SWAPPED,
+    )
+    swap_rb = source_colorspace in (Colorspace.BGR565, Colorspace.BGR565_SWAPPED)
     algorithm_info = DitherAlgorithm.algorithm_map[algorithm]
     mx = algorithm_info["mx"]
     count = algorithm_info["count"]
@@ -936,7 +983,7 @@ def boundary_fill(
     x: int,
     y: int,
     fill_color_value: int,
-    replaced_color_value: Optional[int] = None,
+    replaced_color_value: Optional[int] = -1,
 ):
     """Draws the color value into the destination bitmap enclosed
     area of pixels of the background_value color. Like "Paint Bucket"
@@ -947,12 +994,12 @@ def boundary_fill(
     :param int y: y-pixel position of the first pixel to check and fill if needed
     :param int fill_color_value: Bitmap palette index that will be written into the
            enclosed area in the destination bitmap
-    :param int replaced_color_value: Bitmap palette index that will filled with the
-           value color in the enclosed area in the destination bitmap"""
-    if fill_color_value == replaced_color_value:
-        return
+    :param int replaced_color_value: Palette index to replace. If omitted or -1,
+           use the color at (x, y). Explicit None preserves Blinka's unfiltered fill."""
     if replaced_color_value == -1:
         replaced_color_value = dest_bitmap[x, y]
+    if fill_color_value == replaced_color_value:
+        return
 
     fill_points = deque([(x, y)])
     # Every point ever queued, so each one is queued once.
