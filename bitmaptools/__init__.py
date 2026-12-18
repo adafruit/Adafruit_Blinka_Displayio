@@ -834,9 +834,10 @@ def dither(
     :param bitmap dest_bitmap: Destination bitmap.  It must have
       a value_count of 2 or 65536.  The stored values are 0 and the maximum pixel value.
     :param bitmap source_bitmap: Source bitmap that contains the
-      graphical region to be dithered.  It must have a value_count of 65536.
+      graphical region to be dithered. Use an 8-bit bitmap for ``L8``
+      or a 16-bit bitmap for RGB/BGR colorspaces.
     :param source_colorspace: The colorspace of the image. The supported colorspaces
-      are ``RGB565``, ``BGR565``, ``RGB565_SWAPPED``, and ``BGR565_SWAPPED``
+      are ``L8``, ``RGB565``, ``BGR565``, ``RGB565_SWAPPED``, and ``BGR565_SWAPPED``.
     :param algorithm: The dither algorithm to use, one of the `DitherAlgorithm` values.
     """
     SWAP_BYTES = 1 << 0
