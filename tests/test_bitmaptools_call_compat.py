@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Exercise CircuitPython and legacy Blinka bitmaptools call forms."""
+"""Exercise CircuitPython and legacy Blinka bitmaptools calls and blend masks."""
 
 import importlib
 import sys
@@ -136,6 +136,143 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
             dest, first, second, self.displayio.Colorspace.RGB565_SWAPPED
         )
         self.assertEqual(dest[0, 0], 0x4055)
+
+    def test_alphablend_l8_mask(self):
+        # Zero, full, and partial opacity, including a rounded-up 1/255 mask.
+        mask = self.displayio.Bitmap(3, 2, 256)
+        second = self.displayio.Bitmap(3, 2, 256)
+        for i, (opacity, value) in enumerate(
+            zip((0, 255, 128, 255, 0, 1), (200, 180, 160, 140, 120, 100))
+        ):
+            mask[i], second[i] = opacity, value
+        for mode, expected in (
+            (self.bitmaptools.BlendMode.Normal, (20, 146, 124, 60, 140, 158)),
+            (self.bitmaptools.BlendMode.Screen, (20, 154, 131, 60, 140, 159)),
+        ):
+            with self.subTest(mode=mode):
+                dest = self.displayio.Bitmap(3, 2, 256)
+                for i, value in enumerate((40, 80, 100, 120, 140, 160)):
+                    dest[i] = value
+                self.bitmaptools.alphablend(
+                    dest,
+                    dest,
+                    second,
+                    self.displayio.Colorspace.L8,
+                    blendmode=mode,
+                    skip_source1_index=140,
+                    skip_source2_index=140,
+                    mask=mask,
+                )
+                self.assertEqual(tuple(dest[i] for i in range(6)), expected)
+
+    def test_alphablend_rgb565_mask(self):
+        mask = self.displayio.Bitmap(3, 1, 256)
+        mask[1], mask[2] = 128, 255
+        first = self.displayio.Bitmap(3, 1, 65536)
+        second = self.displayio.Bitmap(3, 1, 65536)
+        dest = self.displayio.Bitmap(3, 1, 65536)
+        for colorspace, green, expected in (
+            (self.displayio.Colorspace.RGB565, 0x07E0, (0, 0x0320, 0x0540)),
+            (self.displayio.Colorspace.BGR565_SWAPPED, 0xE007, (0, 0x2003, 0x4005)),
+        ):
+            with self.subTest(colorspace=colorspace):
+                for i in range(3):
+                    second[i] = green
+                self.bitmaptools.alphablend(dest, first, second, colorspace, mask=mask)
+                self.assertEqual(tuple(dest[i] for i in range(3)), expected)
+
+    def test_swapped_mask_one_source(self):
+        mask = self.displayio.Bitmap(3, 1, 256)
+        mask[1] = 128
+        first = self.displayio.Bitmap(3, 1, 65536)
+        second = self.displayio.Bitmap(3, 1, 65536)
+        dest = self.displayio.Bitmap(3, 1, 65536)
+        first[0] = second[1] = 0xE007  # RGB565 green, byte swapped.
+        for colorspace in (
+            self.displayio.Colorspace.RGB565_SWAPPED,
+            self.displayio.Colorspace.BGR565_SWAPPED,
+        ):
+            with self.subTest(colorspace=colorspace):
+                dest[2] = 0x1234
+                self.bitmaptools.alphablend(
+                    dest,
+                    first,
+                    second,
+                    colorspace,
+                    1,
+                    1,
+                    skip_source1_index=0,
+                    mask=mask,
+                )
+                self.assertEqual(
+                    tuple(dest[i] for i in range(3)), (0xE007, 0xE003, 0x1234)
+                )
+
+    def test_alphablend_mask_rounding(self):
+        # A 128-value mask still uses 8 bits. A nonzero mask can round factor_2 to zero.
+        mask = self.displayio.Bitmap(1, 1, 128)
+        mask[0] = 1
+        for colorspace, values, expected in (
+            (self.displayio.Colorspace.L8, 256, 0),
+            (self.displayio.Colorspace.RGB565, 65536, 42),
+        ):
+            with self.subTest(colorspace=colorspace):
+                dest = self.displayio.Bitmap(1, 1, values)
+                source = self.displayio.Bitmap(1, 1, values)
+                dest[0] = 42
+                self.bitmaptools.alphablend(
+                    dest, source, source, colorspace, 0, 0.25, mask=mask
+                )
+                self.assertEqual(dest[0], expected)
+
+    def test_alphablend_mask_validation(self):
+        dest = self.displayio.Bitmap(2, 1, 256)
+        source = self.displayio.Bitmap(2, 1, 256)
+        dest.fill(42)
+        for mask, error in (
+            (b"\xff\xff", TypeError),
+            (self.displayio.Bitmap(1, 1, 256), ValueError),
+            (self.displayio.Bitmap(2, 2, 256), ValueError),
+            (self.displayio.Bitmap(2, 1, 2), ValueError),
+            (self.displayio.Bitmap(2, 1, 65536), ValueError),
+        ):
+            with self.subTest(mask=mask), self.assertRaises(error):
+                self.bitmaptools.alphablend(
+                    dest, source, source, self.displayio.Colorspace.L8, mask=mask
+                )
+            self.assertEqual((dest[0], dest[1]), (42, 42))
+
+        short_source = self.displayio.Bitmap(1, 1, 256)
+        mask = self.displayio.Bitmap(2, 1, 256)
+        with self.assertRaises(ValueError):
+            self.bitmaptools.alphablend(
+                dest, source, short_source, self.displayio.Colorspace.L8, mask=mask
+            )
+        self.assertEqual((dest[0], dest[1]), (42, 42))
+
+    def test_alphablend_mask_keyword(self):
+        dest = self.displayio.Bitmap(1, 1, 256)
+        first = self.displayio.Bitmap(1, 1, 256)
+        second = self.displayio.Bitmap(1, 1, 256)
+        first[0], second[0] = 40, 200
+        args = (
+            dest,
+            first,
+            second,
+            "L8",
+            0.25,
+            0.75,
+            self.bitmaptools.BlendMode.Normal,
+            None,
+            None,
+        )
+        for kwargs in ({}, {"mask": None}):
+            with self.subTest(kwargs=kwargs):
+                dest[0] = 0
+                self.bitmaptools.alphablend(*args, **kwargs)
+                self.assertEqual(dest[0], 187)
+        with self.assertRaises(TypeError):
+            self.bitmaptools.alphablend(*args, None)
 
     def test_boundary_fill_defaults(self):
         filtered = (3, 2, 1, 3, 2, 1)

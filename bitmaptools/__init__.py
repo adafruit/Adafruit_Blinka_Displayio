@@ -638,6 +638,12 @@ class BlendMode:
     Screen = "bitmaptools.BlendMode.Screen"
 
 
+def _scale_masked_factor(factor, opacity):
+    """Scale a fixed-point blend factor with CircuitPython's integer rounding."""
+    scaled = factor * opacity + 127
+    return scaled // 255 if scaled >= 0 else -(-scaled // 255)
+
+
 @_legacy_keywords(
     dest="dest_bitmap",
     source1="source_bitmap_1",
@@ -655,6 +661,8 @@ def alphablend(
     blendmode: BlendMode = BlendMode.Normal,
     skip_source1_index: Optional[int] = None,
     skip_source2_index: Optional[int] = None,
+    *,
+    mask: Optional[Bitmap] = None,
 ):
     """Alpha blend the two source bitmaps into the destination.
 
@@ -675,6 +683,9 @@ def alphablend(
       source_bitmap_1 that will not be blended, set to None to blend all pixels
     :param int skip_source2_index: Bitmap palette or luminance index in
       source_bitmap_2 that will not be blended, set to None to blend all pixels
+    :param bitmap mask: Optional 8-bit grayscale bitmap of the same size as the other
+      bitmaps. A value of 0 skips source 2. Otherwise its blend factor is scaled by
+      the mask value divided by 255, with fixed-point rounding. ``None`` disables masking.
 
     For the L8 colorspace, the bitmaps must have a bits-per-value of 8.
     For the RGB colorspaces, they must have a bits-per-value of 16."""
@@ -687,11 +698,22 @@ def alphablend(
     if factor_2 is None:
         factor_2 = 1 - factor_1
     ifactor1 = int(factor_1 * 256)
-    ifactor2 = int(factor_2 * 256)
+    ifactor2_base = ifactor2 = int(factor_2 * 256)
 
     dest = dest_bitmap
     source1, source2 = source_bitmap_1, source_bitmap_2
     width, height = dest.width, dest.height
+
+    if mask is not None:
+        if not isinstance(mask, Bitmap):
+            raise TypeError("mask must be a Bitmap")
+        if any(
+            (bitmap.width, bitmap.height) != (width, height)
+            for bitmap in (mask, source1, source2)
+        ):
+            raise ValueError("Mask bitmap size must match the other bitmaps")
+        if mask._bits_per_value != 8:  # pylint: disable=protected-access
+            raise ValueError("Mask bitmap must have 8 bits per pixel")
 
     if colorspace in (Colorspace.L8, "L8"):
         for y in range(height):
@@ -700,6 +722,10 @@ def alphablend(
                 sp2 = source2[x, y]
                 blend_source1 = skip_source1_index is None or sp1 != skip_source1_index
                 blend_source2 = skip_source2_index is None or sp2 != skip_source2_index
+                if mask is not None:
+                    opacity = mask[x, y]
+                    ifactor2 = _scale_masked_factor(ifactor2_base, opacity)
+                    blend_source2 = blend_source2 and opacity != 0
 
                 if blend_source1 and blend_source2:
                     sda = sp1 * ifactor1
@@ -711,7 +737,7 @@ def alphablend(
                         blend = sca + sda * (256 - ifactor2) // 256
 
                     denom = ifactor1 + ifactor2 - ifactor1 * ifactor2 // 256
-                    pixel = blend // denom
+                    pixel = 0 if mask is not None and denom <= 0 else blend // denom
                 elif blend_source1:
                     pixel = sp1 * ifactor1 // 256
                 elif blend_source2:
@@ -743,9 +769,15 @@ def alphablend(
 
                 blend_source1 = skip_source1_index is None or sp1 != skip_source1_index
                 blend_source2 = skip_source2_index is None or sp2 != skip_source2_index
+                if mask is not None:
+                    opacity = mask[x, y]
+                    ifactor2 = _scale_masked_factor(ifactor2_base, opacity)
+                    blend_source2 = blend_source2 and opacity != 0
 
                 if blend_source1 and blend_source2:
                     ifactor_blend = ifactor1 + ifactor2 - ifactor1 * ifactor2 // 256
+                    if mask is not None and ifactor_blend <= 0:
+                        continue
 
                     red_dca = ((sp1 & r_mask) >> 8) * ifactor1
                     grn_dca = ((sp1 & g_mask) >> 3) * ifactor1
@@ -773,16 +805,18 @@ def alphablend(
                     if swap:
                         pixel = ((pixel & 0xFF) << 8) | ((pixel >> 8) & 0xFF)
 
-                elif blend_source1:
-                    r = ((sp1 & r_mask) * ifactor1 // 256) & r_mask
-                    g = ((sp1 & g_mask) * ifactor1 // 256) & g_mask
-                    b = ((sp1 & b_mask) * ifactor1 // 256) & b_mask
+                elif blend_source1 or blend_source2:
+                    source_pixel, factor = (
+                        (sp1, ifactor1) if blend_source1 else (sp2, ifactor2)
+                    )
+                    r = ((source_pixel & r_mask) * factor // 256) & r_mask
+                    g = ((source_pixel & g_mask) * factor // 256) & g_mask
+                    b = ((source_pixel & b_mask) * factor // 256) & b_mask
                     pixel = r | g | b
-                elif blend_source2:
-                    r = ((sp2 & r_mask) * ifactor2 // 256) & r_mask
-                    g = ((sp2 & g_mask) * ifactor2 // 256) & g_mask
-                    b = ((sp2 & b_mask) * ifactor2 // 256) & b_mask
-                    pixel = r | g | b
+                    # A mask can leave only one source at this pixel. Write it in
+                    # the requested byte order without changing legacy unmasked calls.
+                    if swap and mask is not None:
+                        pixel = ((pixel & 0xFF) << 8) | ((pixel >> 8) & 0xFF)
                 else:
                     pixel = dest[x, y]
 
