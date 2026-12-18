@@ -130,11 +130,12 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
         dest = self.displayio.Bitmap(1, 1, 65536)
         first = self.displayio.Bitmap(1, 1, 65536)
         second = self.displayio.Bitmap(1, 1, 65536)
+        first[0, 0] = 0x00F8  # RGB565 red, byte swapped.
         second[0, 0] = 0xE007  # RGB565 green, byte swapped.
         self.bitmaptools.alphablend(
-            dest, first, second, self.displayio.Colorspace.RGB565_SWAPPED, 0
+            dest, first, second, self.displayio.Colorspace.RGB565_SWAPPED
         )
-        self.assertEqual(dest[0, 0], 0xE007)
+        self.assertEqual(dest[0, 0], 0x4055)
 
     def test_boundary_fill_defaults(self):
         filtered = (3, 2, 1, 3, 2, 1)
