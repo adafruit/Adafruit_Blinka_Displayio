@@ -19,7 +19,7 @@ displayio for Blinka
 
 from __future__ import annotations
 from threading import RLock
-from typing import Union, Callable
+from typing import Callable, Optional, Union
 from circuitpython_typing import WriteableBuffer
 from vectorio._rectangle import _VectorShape
 from ._structs import TransformStruct
@@ -236,8 +236,8 @@ class Group:
                         return True
         return False
 
-    def sort(self, key: Callable, reverse: bool) -> None:
-        """Sort the members of the group."""
+    def sort(self, key: Optional[Callable] = None, reverse: bool = False) -> None:
+        """Sort the group's members, optionally using a key or reversing the order."""
         self._layers.sort(key=key, reverse=reverse)
 
     def _finish_refresh(self):

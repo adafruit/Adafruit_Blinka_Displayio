@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Regression tests for multiple displays with simulated hardware."""
+"""Regression tests for displayio with simulated hardware."""
 
 import importlib
 import sys
@@ -72,6 +72,19 @@ class MultiDisplayTests(unittest.TestCase):
         return self.busdisplay.BusDisplay(
             bus, init_sequence, width=8, height=4, auto_refresh=False, **kwargs
         )
+
+    def test_group_sort_defaults(self):
+        group = self.displayio.Group()
+        group.sort()
+
+        for x in (2, 1, 3):
+            group.append(self.displayio.Group(x=x))
+        group.sort(key=lambda layer: layer.x)
+        self.assertEqual([layer.x for layer in group], [1, 2, 3])
+
+        # Keep accepting the legacy Blinka positional form.
+        group.sort(lambda layer: layer.x, True)
+        self.assertEqual([layer.x for layer in group], [3, 2, 1])
 
     def test_shared_i2c_refresh_release(self):
         i2c = FakeI2C()
