@@ -181,6 +181,33 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
                 self.bitmaptools.alphablend(dest, first, second, colorspace, mask=mask)
                 self.assertEqual(tuple(dest[i] for i in range(3)), expected)
 
+    def test_swapped_mask_one_source(self):
+        mask = self.displayio.Bitmap(3, 1, 256)
+        mask[1] = 128
+        first = self.displayio.Bitmap(3, 1, 65536)
+        second = self.displayio.Bitmap(3, 1, 65536)
+        dest = self.displayio.Bitmap(3, 1, 65536)
+        first[0] = second[1] = 0xE007  # RGB565 green, byte swapped.
+        for colorspace in (
+            self.displayio.Colorspace.RGB565_SWAPPED,
+            self.displayio.Colorspace.BGR565_SWAPPED,
+        ):
+            with self.subTest(colorspace=colorspace):
+                dest[2] = 0x1234
+                self.bitmaptools.alphablend(
+                    dest,
+                    first,
+                    second,
+                    colorspace,
+                    1,
+                    1,
+                    skip_source1_index=0,
+                    mask=mask,
+                )
+                self.assertEqual(
+                    tuple(dest[i] for i in range(3)), (0xE007, 0xE003, 0x1234)
+                )
+
     def test_alphablend_mask_rounding(self):
         # A 128-value mask still uses 8 bits. A nonzero mask can round factor_2 to zero.
         mask = self.displayio.Bitmap(1, 1, 128)

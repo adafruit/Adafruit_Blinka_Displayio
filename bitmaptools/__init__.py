@@ -684,8 +684,8 @@ def alphablend(
     :param int skip_source2_index: Bitmap palette or luminance index in
       source_bitmap_2 that will not be blended, set to None to blend all pixels
     :param bitmap mask: Optional 8-bit grayscale bitmap of the same size as the other
-      bitmaps. A value of 0 skips source 2, 255 uses its full blend factor, and
-      intermediate values scale that factor. ``None`` disables masking.
+      bitmaps. A value of 0 skips source 2. Otherwise its blend factor is scaled by
+      the mask value divided by 255, with fixed-point rounding. ``None`` disables masking.
 
     For the L8 colorspace, the bitmaps must have a bits-per-value of 8.
     For the RGB colorspaces, they must have a bits-per-value of 16."""
@@ -805,16 +805,18 @@ def alphablend(
                     if swap:
                         pixel = ((pixel & 0xFF) << 8) | ((pixel >> 8) & 0xFF)
 
-                elif blend_source1:
-                    r = ((sp1 & r_mask) * ifactor1 // 256) & r_mask
-                    g = ((sp1 & g_mask) * ifactor1 // 256) & g_mask
-                    b = ((sp1 & b_mask) * ifactor1 // 256) & b_mask
+                elif blend_source1 or blend_source2:
+                    source_pixel, factor = (
+                        (sp1, ifactor1) if blend_source1 else (sp2, ifactor2)
+                    )
+                    r = ((source_pixel & r_mask) * factor // 256) & r_mask
+                    g = ((source_pixel & g_mask) * factor // 256) & g_mask
+                    b = ((source_pixel & b_mask) * factor // 256) & b_mask
                     pixel = r | g | b
-                elif blend_source2:
-                    r = ((sp2 & r_mask) * ifactor2 // 256) & r_mask
-                    g = ((sp2 & g_mask) * ifactor2 // 256) & g_mask
-                    b = ((sp2 & b_mask) * ifactor2 // 256) & b_mask
-                    pixel = r | g | b
+                    # A mask can leave only one source at this pixel. Write it in
+                    # the requested byte order without changing legacy unmasked calls.
+                    if swap and mask is not None:
+                        pixel = ((pixel & 0xFF) << 8) | ((pixel >> 8) & 0xFF)
                 else:
                     pixel = dest[x, y]
 
