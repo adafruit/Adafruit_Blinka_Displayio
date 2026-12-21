@@ -19,7 +19,7 @@ vectorio for Blinka
 
 import struct
 from collections import deque
-from typing import Union, Tuple
+from typing import Optional, Tuple, Union
 from circuitpython_typing import WriteableBuffer
 from displayio._colorconverter import ColorConverter
 from displayio._colorspace import Colorspace
@@ -42,7 +42,7 @@ _COVER_ASK_SHAPE = 2
 _COVER_SPANS = 3
 
 
-def _contains_coordinate(value) -> int:
+def _shape_integer_argument(value, name) -> int:
     # CircuitPython's mp_obj_get_int accepts custom __int__ methods, but
     # does not implicitly truncate floats or fall back to __index__.
     value_type = type(value)
@@ -54,7 +54,7 @@ def _contains_coordinate(value) -> int:
             convert = cls.__dict__["__int__"]
             break
     if convert is None or convert is float.__int__:
-        raise TypeError("contains() coordinates must be integers")
+        raise TypeError(f"{name} must be an integer")
     # Descriptor methods come from the type, not attributes of the instance.
     bind = getattr(type(convert), "__get__", None)
     if callable(bind):
@@ -65,8 +65,25 @@ def _contains_coordinate(value) -> int:
     # without coercing bool or other int subclasses.
     # pylint: disable-next=unidiomatic-typecheck
     if type(result) is not int:
-        raise TypeError("coordinate __int__ must return an integer")
+        raise TypeError(f"{name}.__int__ must return an integer")
     return result
+
+
+def _shape_style_size(value: int, maximum: int, name: str) -> int:
+    value = _shape_integer_argument(value, name)
+    if not 0 <= value <= maximum:
+        raise ValueError(f"{name} must be in the range 0 to {maximum}")
+    return value
+
+
+def _outline_pixel(value: Optional[int]) -> int:
+    if value is None:
+        return 0
+    value = _shape_integer_argument(value, "outline_color_index")
+    if value < 0:
+        raise ValueError("outline_color_index must be >= 0 or None")
+    # The renderer reserves zero for no pixel and removes the bias before shading.
+    return value + 1
 
 
 def _shape_fast_path(colorspace: Colorspace, shape, pixel_shader):
@@ -82,10 +99,14 @@ def _shape_fast_path(colorspace: Colorspace, shape, pixel_shader):
     # The class itself, not a parent, since a subclass may return something else
     # from _get_pixel
     how = type(shape).__dict__.get("_cover_kind")
-    if how == _COVER_RECTANGLE:
+    if how == _COVER_RECTANGLE and not (
+        shape._radius or (shape._outline_width and shape._outline_color_index)
+    ):
         # _get_pixel is 0 <= x < width and 0 <= y < height
         cover = (how, shape._width, shape._height)
-    elif how == _COVER_CIRCLE:
+    elif how == _COVER_CIRCLE and not (
+        shape._outline_width and shape._outline_color_index
+    ):
         # _get_pixel works out to x * x + y * y <= radius * radius
         cover = (how, shape._radius, shape._radius * shape._radius)
     elif how in (_COVER_ASK_SHAPE, _COVER_SPANS):
@@ -389,7 +410,7 @@ class _VectorShape:
         a display, only its own position applies. Hiding the shape or making
         its color transparent does not affect this test.
         """
-        x, y = _contains_coordinate(x), _contains_coordinate(y)
+        x, y = _shape_integer_argument(x, "x"), _shape_integer_argument(y, "y")
         if not -32768 <= x <= 32767:
             raise ValueError("x must be in the range -32768 to 32767")
         if not -32768 <= y <= 32767:
@@ -645,4 +666,46 @@ class _VectorShape:
         self._absolute_transform = (
             null_transform if group_transform is None else group_transform
         )
+        self._shape_set_dirty()
+
+
+class _OutlinedShape(_VectorShape):
+    """Shared outline properties for circles and rectangles."""
+
+    def __init__(
+        self, pixel_shader: Union[ColorConverter, Palette], x: int, y: int
+    ) -> None:
+        self._outline_width = 0
+        self._outline_color_index = 0
+        super().__init__(pixel_shader, x, y)
+
+    def _init_outline(self, width: int, color_index: Optional[int]) -> None:
+        self._outline_width = _shape_style_size(
+            width, self._outline_limit(), "outline_width"
+        )
+        self._outline_color_index = _outline_pixel(color_index)
+
+    def _outline_limit(self) -> int:
+        raise NotImplementedError("Subclass must supply its outline width limit")
+
+    @property
+    def outline_width(self) -> int:
+        """Width of the outline in pixels, drawn inside the shape's bounds."""
+        return self._outline_width
+
+    @outline_width.setter
+    def outline_width(self, value: int) -> None:
+        self._outline_width = _shape_style_size(
+            value, self._outline_limit(), "outline_width"
+        )
+        self._shape_set_dirty()
+
+    @property
+    def outline_color_index(self) -> Optional[int]:
+        """Outline color index, or ``None`` to let the fill reach the edge."""
+        return self._outline_color_index - 1 if self._outline_color_index else None
+
+    @outline_color_index.setter
+    def outline_color_index(self, value: Optional[int]) -> None:
+        self._outline_color_index = _outline_pixel(value)
         self._shape_set_dirty()

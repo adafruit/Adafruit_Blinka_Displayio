@@ -21,7 +21,7 @@ from __future__ import annotations
 from threading import RLock
 from typing import Callable, Optional, Union
 from circuitpython_typing import WriteableBuffer
-from vectorio._rectangle import _VectorShape
+from vectorio._vectorshape import _VectorShape
 from ._structs import TransformStruct
 from ._tilegrid import TileGrid
 from ._colorspace import Colorspace
