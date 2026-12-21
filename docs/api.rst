@@ -12,11 +12,13 @@ Primary display
 ---------------
 
 User-created displays start without a root group or a primary selection.
-With a Blinka version that supports ``supervisor.runtime.display``, assign a
-live display explicitly to make it the primary display. Assigning a different
-display or ``None`` does not release the previous display. Call its
-``deinit()`` method to release it; releasing the primary display also clears
-the selection.
+Using ``supervisor.runtime.display`` requires Adafruit Blinka 10.6.0 or newer.
+Older Blinka versions can still use Displayio without this feature.
+
+Assign a live display explicitly to make it the primary display. Assigning a
+different display or ``None`` does not release the previous display. Call its
+``deinit()`` method to release it; releasing the primary display also clears the
+selection.
 
 The selection applies only to the current Python process. Blinka does not
 redirect the host console to the display or preserve it between processes.
