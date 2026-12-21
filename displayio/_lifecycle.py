@@ -8,8 +8,11 @@ import os
 import threading
 from functools import partial, wraps
 
+from ._group import circuitpython_splash
+
 displays = []
 display_buses = []
+_primary_display = None  # pylint: disable=invalid-name
 _lock = threading.RLock()
 _background_tick = threading.Condition(_lock)
 
@@ -74,6 +77,26 @@ def allocate_display_bus(new_display_bus):
     display_buses.append(new_display_bus)
 
 
+@synchronized
+def get_primary_display():
+    """Return the display explicitly selected through Blinka's supervisor."""
+    return _primary_display
+
+
+@synchronized
+def set_primary_display(display):
+    """Select a live display by identity, or clear the selection without releasing it."""
+    global _primary_display  # pylint: disable=global-statement
+    if display is not None:
+        if not any(current is display for current in displays):
+            raise TypeError("display must be an active Displayio display or None")
+        # The shared default group is available only when it is not already in use.
+        # pylint: disable=protected-access
+        if display._core.current_group is None and not circuitpython_splash._in_group:
+            display._set_root_group(circuitpython_splash)
+    _primary_display = display
+
+
 def _unlink(registry, target):
     for index, current in enumerate(registry):
         if current is target:
@@ -112,8 +135,11 @@ def _release_unused(resource):
 
 
 def _detach_display(display):
+    global _primary_display  # pylint: disable=global-statement
     if not _unlink(displays, display):
         return
+    if _primary_display is display:
+        _primary_display = None
     display._deinited = True  # pylint: disable=protected-access
     try:
         display._release()  # pylint: disable=protected-access

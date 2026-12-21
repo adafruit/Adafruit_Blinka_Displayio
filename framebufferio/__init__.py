@@ -216,10 +216,6 @@ class FramebufferDisplay:
             if rotation != 0:
                 self.rotation = rotation
 
-            # pylint: disable-next=protected-access
-            if not circuitpython_splash._in_group:
-                self._set_root_group(circuitpython_splash)
-
             # Registered once it is set up: the display thread and
             # release_displays() only ever see complete displays
             allocate_display(self)

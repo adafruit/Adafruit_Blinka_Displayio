@@ -98,7 +98,7 @@ class FakeFramebuffer:
         self.releases += 1
 
 
-class MultiDisplayTests(unittest.TestCase):
+class _DisplayTestCase(unittest.TestCase):
     def setUp(self):
         # Blinka's hardware modules select a platform at import time. Use the
         # real display classes with a fake controller and no worker thread.
@@ -151,6 +151,8 @@ class MultiDisplayTests(unittest.TestCase):
             **kwargs,
         )
 
+
+class MultiDisplayTests(_DisplayTestCase):
     def test_group_sort_defaults(self):
         group = self.displayio.Group()
         group.sort()
@@ -519,6 +521,7 @@ class MultiDisplayTests(unittest.TestCase):
         i2c = FakeI2C()
         bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
         existing = self.make_lcd(bus)
+        existing.root_group = self.displayio.Group()
         unlock = i2c.unlock
         io_error = OSError("write failed")
 
@@ -551,7 +554,7 @@ class MultiDisplayTests(unittest.TestCase):
         i2c = FakeI2C()
         epaper_bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
         epaper = self._make_epaper(epaper_bus)
-        self.assertIsNotNone(lcd.root_group)
+        self.assertIsNone(lcd.root_group)
         self.assertIsNone(epaper.root_group)
         epaper.root_group = self.displayio.Group()
         stop_command = (0x3D, b"\x80\x10")
@@ -616,3 +619,78 @@ class MultiDisplayTests(unittest.TestCase):
                 report for report in i2c.writes if report in (refresh, stop1, stop2)
             ]
             self.assertEqual(commands, [refresh, stop1, stop2, refresh])
+
+
+class PrimaryDisplayTests(_DisplayTestCase):
+    # These hooks are the interface Blinka's supervisor delegates to when installed.
+    # pylint: disable=protected-access
+
+    def test_unselected_displays(self):
+        with patch.dict(sys.modules, {"supervisor": None}):
+            bus = self.i2cdisplaybus.I2CDisplayBus(FakeI2C(), device_address=0x3C)
+            displays = (
+                self.make_lcd(bus),
+                self._make_epaper(bus),
+                self.framebufferio.FramebufferDisplay(
+                    FakeFramebuffer(), auto_refresh=False
+                ),
+            )
+        self.assertIsNone(self.displayio._get_primary_display())
+        for display in displays:
+            self.assertIsNone(display.root_group)
+
+    def test_switch_and_clear_primary(self):
+        bus = self.i2cdisplaybus.I2CDisplayBus(FakeI2C(), device_address=0x3C)
+        first = self.make_lcd(bus)
+        second = self.make_lcd(bus)
+        group = self.displayio.Group()
+        second.root_group = group
+
+        self.displayio._set_primary_display(first)
+        self.assertIs(self.displayio._get_primary_display(), first)
+        default_group = first.root_group
+        self.assertIsNotNone(default_group)
+
+        self.displayio._set_primary_display(second)
+        self.assertIs(self.displayio._get_primary_display(), second)
+        self.displayio._set_primary_display(None)
+        self.assertIsNone(self.displayio._get_primary_display())
+        self.assertIs(first.root_group, default_group)
+        self.assertIs(second.root_group, group)
+        self.assertEqual(self.displayio.displays, [first, second])
+        self.assertEqual(self.displayio.display_buses, [bus])
+
+    def test_live_subclass_identity(self):
+        # pylint: disable-next=too-few-public-methods
+        class Driver(self.busdisplay.BusDisplay):
+            """A typical Displayio driver inheriting BusDisplay."""
+
+        class EqualToDisplay:
+            def __eq__(self, _other):
+                return True
+
+        bus = self.i2cdisplaybus.I2CDisplayBus(FakeI2C(), device_address=0x3C)
+        display = Driver(bus, b"", width=8, height=4, auto_refresh=False)
+        self.displayio._set_primary_display(display)
+        self.assertIs(self.displayio._get_primary_display(), display)
+        with self.assertRaises(TypeError):
+            self.displayio._set_primary_display(EqualToDisplay())
+        self.assertIs(self.displayio._get_primary_display(), display)
+
+        display.deinit()
+        self.assertIsNone(self.displayio._get_primary_display())
+        with self.assertRaises(TypeError):
+            self.displayio._set_primary_display(display)
+
+    def test_release_clears_primary(self):
+        for release_all in (False, True):
+            with self.subTest(release_all=release_all):
+                raw_bus = FakeI2C()
+                bus = self.i2cdisplaybus.I2CDisplayBus(raw_bus, device_address=0x3C)
+                self.displayio._set_primary_display(self.make_lcd(bus))
+                if release_all:
+                    self.displayio.release_displays()
+                else:
+                    bus.deinit()
+                self.assertIsNone(self.displayio._get_primary_display())
+                self.assertFalse(raw_bus.deinitialized)
