@@ -714,6 +714,23 @@ class BitmapSourceTests(_DisplayTestCase):
         with self.assertRaises(ValueError):
             _ = bitmap[0]
 
+    def test_palette_table_close(self):
+        bitmap = self.displayio.Bitmap(8, 4, 2)
+        bitmap.fill(1)
+        display, tilegrid, backing = self._show_tilegrid(8, bitmap)
+
+        class ClosingColor(int):
+            def __rshift__(self, shift):
+                bitmap.deinit()
+                return super().__rshift__(shift)
+
+        tilegrid.pixel_shader[1] = ClosingColor(0xFFFFFE)
+        self.assertEqual(bitmap.width, 8)
+        self.assertTrue(display.refresh())
+        self.assertEqual(backing.buffer, bytes(64))
+        with self.assertRaises(ValueError):
+            _ = bitmap[0]
+
 
 class PrimaryDisplayTests(_DisplayTestCase):
     # These hooks are the interface Blinka's supervisor delegates to when installed.

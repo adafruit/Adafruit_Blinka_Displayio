@@ -1183,6 +1183,9 @@ class TileGrid:
             colors, opaque = _palette_table(
                 self._pixel_shader, colorspace, 1 << bitmap._bits_per_value
             )
+            # Resolving a palette value may run user-defined color arithmetic.
+            if bitmap._data is None:
+                return False
             geometry = (start, x_stride, y_stride, x_shift, y_shift)
             geometry += (start_x, end_x, start_y, end_y)
             covered = _fill_pixels(
@@ -1230,6 +1233,8 @@ class TileGrid:
             table = _converter_table(
                 self._pixel_shader, colorspace, 1 << bitmap._bits_per_value
             )
+            if bitmap._data is None:
+                return False
             if table is not None:
                 geometry = (start, x_stride, y_stride, x_shift, y_shift)
                 geometry += (start_x, end_x, start_y, end_y)
@@ -1245,6 +1250,8 @@ class TileGrid:
                 return full_coverage and covered
 
         convert = _inline_convert(colorspace, bitmap, self._pixel_shader)
+        if in_memory and bitmap._data is None:
+            return False
         if convert is not None:
             geometry = (start, x_stride, y_stride, x_shift, y_shift)
             geometry += (start_x, end_x, start_y, end_y)
@@ -1264,6 +1271,8 @@ class TileGrid:
             colors, opaque = _palette_table(
                 self._pixel_shader, colorspace, 1 << bitmap._bits_per_value
             )
+            if bitmap._data is None:
+                return False
             geometry = (start, x_stride, y_stride, x_shift, y_shift)
             geometry += (start_x, end_x, start_y, end_y)
             pack = (
