@@ -17,15 +17,16 @@ _lock = threading.RLock()
 _background_tick = threading.Condition(_lock)
 
 
-def _reset_lock():
-    global _lock, _background_tick  # pylint: disable=global-statement
+def _reset_after_fork():
+    global _lock, _background_tick, _primary_display  # pylint: disable=global-statement
     _lock = threading.RLock()
     _background_tick = threading.Condition(_lock)
+    _primary_display = None
 
 
 if hasattr(os, "register_at_fork"):
     # The inherited lock may have been held by a display thread that no longer exists.
-    os.register_at_fork(after_in_child=_reset_lock)
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def synchronized(method):

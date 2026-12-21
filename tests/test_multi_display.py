@@ -5,6 +5,8 @@
 """Regression tests for displayio with simulated hardware."""
 
 import importlib
+import os
+import signal
 import sys
 import threading
 import unittest
@@ -694,3 +696,22 @@ class PrimaryDisplayTests(_DisplayTestCase):
                     bus.deinit()
                 self.assertIsNone(self.displayio._get_primary_display())
                 self.assertFalse(raw_bus.deinitialized)
+
+    @unittest.skipUnless(hasattr(os, "register_at_fork"), "requires POSIX fork")
+    def test_child_starts_unselected(self):
+        bus = self.i2cdisplaybus.I2CDisplayBus(FakeI2C(), device_address=0x3C)
+        display = self.make_lcd(bus)
+        self.displayio._set_primary_display(display)
+
+        pid = os.fork()
+        if pid == 0:
+            exit_code = 1
+            try:
+                signal.alarm(3)
+                if self.displayio._get_primary_display() is None:
+                    exit_code = 0
+            finally:
+                os._exit(exit_code)  # pylint: disable=protected-access
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertIs(self.displayio._get_primary_display(), display)
