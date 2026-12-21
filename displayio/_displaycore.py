@@ -233,6 +233,7 @@ class _DisplayCore:
 
         if self.current_group is not None:
             self.current_group._in_group = False
+            self.current_group = None
 
     def fill_area(
         self,

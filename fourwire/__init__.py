@@ -29,6 +29,12 @@ from displayio._constants import (
     DISPLAY_COMMAND,
     DISPLAY_DATA,
 )
+from displayio._lifecycle import (
+    allocate_display_bus,
+    cleanup_all,
+    deinit_display_bus,
+    requires_active,
+)
 
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
@@ -52,13 +58,10 @@ class FourWire:
     ):
         """Create a FourWire object associated with the given pins.
 
-        The SPI bus and pins are then in use by the display until
-        displayio.release_displays() is called even after a reload. (It does this so
-        CircuitPython can use the display after your code is done.)
-        So, the first time you initialize a display bus in code.py you should call
-        :py:func`displayio.release_displays` first, otherwise it will error after the
-        first code.py run.
+        Use :meth:`deinit` to release this display bus and its control pins.
+        The supplied SPI bus remains caller-owned.
         """
+        self._deinited = False
         self._dc = digitalio.DigitalInOut(command)
         self._dc.switch_to_output(value=False)
 
@@ -79,18 +82,18 @@ class FourWire:
         else:
             self._reset = None
         self._spi = spi_bus
+        allocate_display_bus(self)
 
-    def _release(self):
-        self.reset()
-        self._spi.deinit()
-        self._dc.deinit()
+    def deinit(self) -> None:
+        """Release attached displays and control pins without closing the SPI bus."""
+        deinit_display_bus(self)
 
-        if self._chip_select is not None:
-            self._chip_select.deinit()
+    def _release(self) -> None:
+        pins = (self._dc, self._chip_select, self._reset)
+        self._dc = self._chip_select = self._reset = self._spi = None
+        cleanup_all(pin.deinit for pin in pins if pin is not None)
 
-        if self._reset is not None:
-            self._reset.deinit()
-
+    @requires_active
     def reset(self) -> None:
         """Performs a hardware reset via the reset pin.
         Raises an exception if called when no reset pin is available.
@@ -101,6 +104,7 @@ class FourWire:
             self._reset.value = True
             time.sleep(0.001)
 
+    @requires_active
     def send(
         self,
         command,
@@ -152,6 +156,7 @@ class FourWire:
         self._spi.unlock()
         return True
 
+    @requires_active
     def _begin_transaction(self) -> bool:
         """Begin the SPI transaction by locking, configuring, and setting Chip Select"""
         if not self._spi.try_lock():

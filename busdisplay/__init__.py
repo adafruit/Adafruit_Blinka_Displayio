@@ -25,6 +25,13 @@ from circuitpython_typing import WriteableBuffer, ReadableBuffer
 from displayio._displaycore import _DisplayCore
 from displayio._colorconverter import ColorConverter
 from displayio._group import Group, circuitpython_splash
+from displayio._lifecycle import (
+    allocate_display,
+    check_active,
+    deinit_display,
+    requires_active,
+    synchronized,
+)
 from displayio._area import Area
 from displayio._bitmap import _start_collection
 from displayio._constants import (
@@ -53,6 +60,7 @@ class BusDisplay:
     that will contain the initialization sequence at minimum.
     """
 
+    @synchronized
     def __init__(
         self,
         display_bus: _DisplayBus,
@@ -121,6 +129,9 @@ class BusDisplay:
 
         # Turn off auto-refresh as we init
         self._auto_refresh = False
+        check_active(display_bus)
+        self._deinited = False
+        self._display_resource = display_bus
         ram_width = 0x100
         ram_height = 0x100
         if single_byte_bounds:
@@ -235,10 +246,6 @@ class BusDisplay:
             self._set_root_group(circuitpython_splash)
         self.auto_refresh = auto_refresh
 
-        from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
-            allocate_display,
-        )
-
         allocate_display(self)
 
     def _send_pixels(self, pixels):
@@ -276,6 +283,7 @@ class BusDisplay:
         When auto refresh is on, updates the display immediately. (The display will also
         update without calls to this.)
         """
+        check_active(self)
         maximum_ms_per_real_frame = 0xFFFFFFFF
         if minimum_frames_per_second > 0:
             maximum_ms_per_real_frame = 1000 // minimum_frames_per_second
@@ -303,11 +311,12 @@ class BusDisplay:
                 current_ms_since_real_refresh % target_ms_per_frame
             )
             time.sleep(remaining_time / 1000)
-        self._first_manual_refresh = False
         self._refresh_display()
         return True
 
+    @requires_active
     def _refresh_display(self):
+        self._first_manual_refresh = False
         if not self._core.start_refresh():
             return False
 
@@ -424,6 +433,7 @@ class BusDisplay:
             self._core.end_transaction()
         return True
 
+    @requires_active
     def fill_row(self, y: int, buffer: WriteableBuffer) -> WriteableBuffer:
         """Extract the pixels from a single row"""
         if self._core.colorspace.depth != 16:
@@ -442,10 +452,22 @@ class BusDisplay:
         self._core.fill_area(area, mask, buffer)
         return buffer
 
+    def deinit(self) -> None:
+        """Release this display and its display bus if no other display uses it.
+
+        The SPI or I2C object passed to the display bus remains open.
+        """
+        deinit_display(self)
+
     def _release(self) -> None:
         """Release the display and free its resources"""
-        self.auto_refresh = False
+        self._auto_refresh = False
         self._core.release_display_core()
+        if self._backlight_type is not None:
+            backlight = self._backlight
+            self._backlight = None
+            self._backlight_type = None
+            backlight.deinit()
 
     def _reset(self) -> None:
         """Reset the display"""
@@ -456,21 +478,25 @@ class BusDisplay:
             self._set_root_group(circuitpython_splash)
 
     @property
+    @requires_active
     def auto_refresh(self) -> bool:
         """True when the display is refreshed automatically."""
         return self._auto_refresh
 
     @auto_refresh.setter
+    @requires_active
     def auto_refresh(self, value: bool):
         self._first_manual_refresh = not value
         self._auto_refresh = value
 
     @property
+    @requires_active
     def brightness(self) -> float:
         """The brightness of the display as a float. 0.0 is off and 1.0 is full `brightness`."""
         return self._brightness
 
     @brightness.setter
+    @requires_active
     def brightness(self, value: float):
         if 0 <= float(value) <= 1.0:
             if not self._backlight_on_high:
@@ -509,21 +535,25 @@ class BusDisplay:
             raise ValueError("Brightness must be between 0.0 and 1.0")
 
     @property
+    @requires_active
     def width(self) -> int:
         """Display Width"""
         return self._core.get_width()
 
     @property
+    @requires_active
     def height(self) -> int:
         """Display Height"""
         return self._core.get_height()
 
     @property
+    @requires_active
     def rotation(self) -> int:
         """The rotation of the display as an int in degrees."""
         return self._core.get_rotation()
 
     @rotation.setter
+    @requires_active
     def rotation(self, value: int):
         if value % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
@@ -538,11 +568,13 @@ class BusDisplay:
             )
 
     @property
+    @requires_active
     def bus(self) -> _DisplayBus:
         """Current Display Bus"""
         return self._core.get_bus()
 
     @property
+    @requires_active
     def root_group(self) -> Group:
         """
         The root group on the display.
@@ -553,5 +585,6 @@ class BusDisplay:
         return self._core.current_group
 
     @root_group.setter
+    @requires_active
     def root_group(self, new_group: Group) -> None:
         self._set_root_group(new_group)

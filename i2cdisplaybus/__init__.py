@@ -27,6 +27,11 @@ import busio
 import digitalio
 from circuitpython_typing import ReadableBuffer
 from displayio._constants import CHIP_SELECT_UNTOUCHED, DISPLAY_COMMAND
+from displayio._lifecycle import (
+    allocate_display_bus,
+    deinit_display_bus,
+    requires_active,
+)
 
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
@@ -40,12 +45,10 @@ class I2CDisplayBus:
     def __init__(self, i2c_bus: busio.I2C, *, device_address: int, reset=None):
         """Create a I2CDisplayBus object associated with the given I2C bus and reset pin.
 
-        The I2C bus and pins are then in use by the display until displayio.release_displays() is
-        called even after a reload. (It does this so CircuitPython can use the display after your
-        code is done.) So, the first time you initialize a display bus in code.py you should call
-        :py:func`displayio.release_displays` first, otherwise it will error after the first
-        code.py run.
+        Use :meth:`deinit` to release this display bus and its reset pin.
+        The supplied I2C bus remains caller-owned.
         """
+        self._deinited = False
 
         if reset is not None:
             self._reset = digitalio.DigitalInOut(reset)
@@ -55,22 +58,19 @@ class I2CDisplayBus:
         self._i2c = i2c_bus
         self._dev_addr = device_address
 
-        from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
-            allocate_display_bus,
-        )
-
         allocate_display_bus(self)
 
     def deinit(self) -> None:
-        """Release the I2C bus and reset pin."""
-        self.reset()
-        self._i2c.deinit()
-        if self._reset is not None:
-            self._reset.deinit()
+        """Release attached displays and the reset pin without closing the I2C bus."""
+        deinit_display_bus(self)
 
-    def _release(self):
-        self.deinit()
+    def _release(self) -> None:
+        reset, self._reset = self._reset, None
+        self._i2c = None
+        if reset is not None:
+            reset.deinit()
 
+    @requires_active
     def reset(self) -> None:
         """
         Performs a hardware reset via the reset pin if one is present.
@@ -83,6 +83,7 @@ class I2CDisplayBus:
         time.sleep(0.0001)
         self._reset.value = True
 
+    @requires_active
     def send(self, command: int, data: ReadableBuffer) -> None:
         """
         Sends the given command value followed by the full set of data. Display state,
@@ -152,6 +153,7 @@ class I2CDisplayBus:
         self._i2c.unlock()
         return True
 
+    @requires_active
     def _begin_transaction(self) -> bool:
         """Lock the bus before sending data."""
         return self._i2c.try_lock()

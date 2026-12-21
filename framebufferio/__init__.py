@@ -74,6 +74,13 @@ from typing import Optional
 from circuitpython_typing import WriteableBuffer
 from displayio._displaycore import _DisplayCore
 from displayio._group import Group, circuitpython_splash
+from displayio._lifecycle import (
+    allocate_display,
+    check_active,
+    deinit_display,
+    requires_active,
+    synchronized,
+)
 from displayio._area import Area
 from displayio._bitmap import _start_collection
 from displayio._constants import NO_COMMAND
@@ -101,6 +108,7 @@ class FramebufferDisplay:
     in CircuitPython, Display objects live until ``displayio.release_displays()`` is called.
     """
 
+    @synchronized
     def __init__(
         self,
         framebuffer,
@@ -118,10 +126,6 @@ class FramebufferDisplay:
             90 degree increments (0, 90, 180, 270)
         """
         # pylint: disable=too-many-statements
-        from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
-            allocate_display,
-        )
-
         # Taken while a frame is drawn, the root group changes and the display is
         # released, which the display thread and the main thread may do at the
         # same time
@@ -135,6 +139,8 @@ class FramebufferDisplay:
         # Counts the root group changes, which a frame being drawn must notice
         self._root_changes = 0
         self._refresh_error = None
+        self._deinited = False
+        self._display_resource = framebuffer
         self._framebuffer = framebuffer
 
         width = framebuffer._get_width()  # pylint: disable=protected-access
@@ -288,6 +294,7 @@ class FramebufferDisplay:
         :param int minimum_frames_per_second: The minimum number of times the screen should be
             updated per second.
         """
+        check_active(self)
         maximum_ms_per_real_frame = 0xFFFFFFFF
         if minimum_frames_per_second > 0:
             maximum_ms_per_real_frame = 1000 // minimum_frames_per_second
@@ -315,12 +322,13 @@ class FramebufferDisplay:
                 current_ms_since_real_refresh % target_ms_per_frame
             )
             time.sleep(remaining_time / 1000)
-        self._first_manual_refresh = False
         self._refresh_display()
         return True
 
+    @requires_active
     def _refresh_display(self) -> None:
         with self._locked():
+            self._first_manual_refresh = False
             self._refresh_display_locked()
 
     def _refresh_display_locked(self) -> None:
@@ -410,6 +418,7 @@ class FramebufferDisplay:
         if area_written is not None:
             area_written(clipped.x1, clipped.y1, clipped.x2, clipped.y2)
 
+    @requires_active
     def fill_row(self, y: int, buffer: WriteableBuffer) -> WriteableBuffer:
         """Extract the pixels from a single row
 
@@ -454,13 +463,16 @@ class FramebufferDisplay:
             else:
                 self._refresh_error = None
 
+    def deinit(self) -> None:
+        """Release this display and its framebuffer if no other display uses it."""
+        deinit_display(self)
+
     def _release(self) -> None:
         """Release the display and free its resources"""
         with self._locked():
-            self.auto_refresh = False
+            self._auto_refresh = False
             self._core.release_display_core()
             self._release_bufinfo()
-            self._framebuffer._deinit()  # pylint: disable=protected-access
 
     def _reset(self) -> None:
         """Reset the display"""
@@ -471,16 +483,19 @@ class FramebufferDisplay:
             self._set_root_group(circuitpython_splash)
 
     @property
+    @requires_active
     def auto_refresh(self) -> bool:
         """True when the display is refreshed automatically."""
         return self._auto_refresh
 
     @auto_refresh.setter
+    @requires_active
     def auto_refresh(self, value: bool):
         self._first_manual_refresh = not value
         self._auto_refresh = value
 
     @property
+    @requires_active
     def brightness(self) -> float:
         """The brightness of the display as a float. 0.0 is off and 1.0 is full brightness."""
         getter = getattr(self._framebuffer, "_get_brightness", None)
@@ -490,6 +505,7 @@ class FramebufferDisplay:
         return brightness
 
     @brightness.setter
+    @requires_active
     def brightness(self, value: float):
         value = float(value)
         if not 0.0 <= value <= 1.0:
@@ -500,21 +516,25 @@ class FramebufferDisplay:
         setter(value)
 
     @property
+    @requires_active
     def width(self) -> int:
         """Gets the width of the framebuffer"""
         return self._core.get_width()
 
     @property
+    @requires_active
     def height(self) -> int:
         """Gets the height of the framebuffer"""
         return self._core.get_height()
 
     @property
+    @requires_active
     def rotation(self) -> int:
         """The rotation of the display as an int in degrees."""
         return self._core.get_rotation()
 
     @rotation.setter
+    @requires_active
     def rotation(self, value: int):
         if value % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
@@ -536,11 +556,13 @@ class FramebufferDisplay:
                 )
 
     @property
+    @requires_active
     def framebuffer(self):
         """The framebuffer being used by the display"""
         return self._framebuffer
 
     @property
+    @requires_active
     def root_group(self) -> Group:
         """The root group on the display.
         If the root group is set to `displayio.CIRCUITPYTHON_TERMINAL`, the default
@@ -550,5 +572,6 @@ class FramebufferDisplay:
         return self._core.current_group
 
     @root_group.setter
+    @requires_active
     def root_group(self, new_group: Group) -> None:
         self._set_root_group(new_group)
