@@ -7,10 +7,14 @@
 import importlib
 import os
 import signal
+import struct
 import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from unittest.mock import patch
 from weakref import ref
@@ -730,6 +734,176 @@ class BitmapSourceTests(_DisplayTestCase):
         self.assertEqual(backing.buffer, bytes(64))
         with self.assertRaises(ValueError):
             _ = bitmap[0]
+
+
+class OnDiskBitmapTests(_DisplayTestCase):
+    _WIDTH = 8
+    _HEIGHT = 12
+
+    def _bmp_bytes(self, *, indexed):
+        # A Windows BMP of solid red. Its indexed variant maps index 0 to green.
+        if indexed:
+            palette = b"\x00\xff\x00\x00\x00\x00\xff\x00"
+            pixel = b"\x01"
+        else:
+            palette = b""
+            pixel = b"\x00\x00\xff"
+        pixels = pixel * (self._WIDTH * self._HEIGHT)
+        offset = 14 + 40 + len(palette)
+        return (
+            struct.pack("<2sIHHI", b"BM", offset + len(pixels), 0, 0, offset)
+            + struct.pack(
+                "<IiiHHIIiiII",
+                40,
+                self._WIDTH,
+                self._HEIGHT,
+                1,
+                8 * len(pixel),
+                0,
+                len(pixels),
+                0,
+                0,
+                2 if indexed else 0,
+                0,
+            )
+            + palette
+            + pixels
+        )
+
+    def _show(self, bitmap, **kwargs):
+        backing = FakeFramebuffer(self._WIDTH, self._HEIGHT)
+        display = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)
+        tilegrid = self.displayio.TileGrid(
+            bitmap, pixel_shader=bitmap.pixel_shader, **kwargs
+        )
+        group = self.displayio.Group()
+        group.append(tilegrid)
+        display.root_group = group
+        return display, tilegrid, backing
+
+    def test_owned_file_context(self):
+        with TemporaryDirectory() as directory:
+            filename = Path(directory) / "picture.bmp"
+            filename.write_bytes(self._bmp_bytes(indexed=True))
+            bitmap = self.displayio.OnDiskBitmap(str(filename))
+            with bitmap as ctx:
+                self.assertIs(ctx, bitmap)
+                self.assertEqual((bitmap.width, bitmap.height), (8, 12))
+                self.assertIsInstance(bitmap.pixel_shader, self.displayio.Palette)
+                file = bitmap._file  # pylint: disable=protected-access
+                self.assertFalse(file.closed)
+            self.assertTrue(file.closed)
+            bitmap.deinit()
+            for name in ("width", "height", "pixel_shader"):
+                with self.subTest(name=name), self.assertRaisesRegex(
+                    ValueError, "deinitialized"
+                ):
+                    getattr(bitmap, name)
+
+    def test_borrowed_file_stays_open(self):
+        with BytesIO(self._bmp_bytes(indexed=True)) as file:
+            bitmap = self.displayio.OnDiskBitmap(file)
+            bitmap.deinit()
+            file.seek(0)
+            self.assertEqual(file.read(2), b"BM")
+
+    def test_failed_load_closes_owned(self):
+        with BytesIO(bytes(138)) as owned, BytesIO(bytes(138)) as borrowed:
+            with patch("displayio._ondiskbitmap.open", create=True, return_value=owned):
+                with self.assertRaisesRegex(ValueError, "Invalid BMP file"):
+                    self.displayio.OnDiskBitmap("invalid.bmp")
+            self.assertTrue(owned.closed)
+            with self.assertRaisesRegex(ValueError, "Invalid BMP file"):
+                self.displayio.OnDiskBitmap(borrowed)
+            self.assertFalse(borrowed.closed)
+
+    def test_grid_redraw_after_close(self):
+        for indexed in (True, False):
+            with self.subTest(indexed=indexed), BytesIO(
+                self._bmp_bytes(indexed=indexed)
+            ) as file:
+                bitmap = self.displayio.OnDiskBitmap(file)
+                display, tilegrid, backing = self._show(bitmap)
+                count = self._WIDTH * self._HEIGHT
+                self.assertTrue(display.refresh())
+                self.assertEqual(
+                    list(memoryview(backing.buffer).cast("H")), [0xF800] * count
+                )
+
+                bitmap.deinit()
+                # Deinit affects future draws only; it does not dirty the grid itself.
+                self.assertTrue(display.refresh())
+                self.assertEqual(backing.swaps, 1)
+                tilegrid.flip_x = True
+                self.assertTrue(display.refresh())
+                color = 0x07E0 if indexed else 0
+                self.assertEqual(
+                    list(memoryview(backing.buffer).cast("H")), [color] * count
+                )
+                display.deinit()
+
+    def test_close_from_row_seek(self):
+        with BytesIO(self._bmp_bytes(indexed=True)) as file:
+            bitmap = self.displayio.OnDiskBitmap(file)
+            display, _, backing = self._show(bitmap)
+
+            def close_on_seek(*_args):
+                bitmap.deinit()
+
+            with patch.object(
+                file, "seek", side_effect=close_on_seek
+            ) as seek, patch.object(
+                file, "read", side_effect=AssertionError("read after deinit")
+            ):
+                self.assertTrue(display.refresh())
+                seek.assert_called_once()
+            self.assertEqual(
+                list(memoryview(backing.buffer).cast("H")),
+                [0x07E0] * (self._WIDTH * self._HEIGHT),
+            )
+            self.assertFalse(file.closed)
+
+    def test_close_with_custom_sampler(self):
+        # pylint: disable-next=too-few-public-methods
+        class CustomBitmap(self.displayio.OnDiskBitmap):
+            def _get_pixel(self, x, y):
+                return 1 - super()._get_pixel(x, y)
+
+        with BytesIO(self._bmp_bytes(indexed=True)) as file:
+            bitmap = CustomBitmap(file)
+            display, tilegrid, backing = self._show(bitmap)
+            self.assertTrue(display.refresh())
+            green = [0x07E0] * (self._WIDTH * self._HEIGHT)
+            self.assertEqual(list(memoryview(backing.buffer).cast("H")), green)
+
+            def close_on_sample(_x, _y):
+                bitmap.deinit()
+                return 1  # The in-flight sample must be discarded, not drawn red.
+
+            tilegrid.flip_y = True
+            with patch.object(bitmap, "_get_pixel", side_effect=close_on_sample) as get:
+                self.assertTrue(display.refresh())
+                get.assert_called_once()
+            self.assertEqual(list(memoryview(backing.buffer).cast("H")), green)
+
+            tilegrid.flip_y = False
+            with patch.object(
+                bitmap, "_get_pixel", side_effect=AssertionError("released sampler")
+            ):
+                self.assertTrue(display.refresh())
+            self.assertEqual(list(memoryview(backing.buffer).cast("H")), green)
+
+    def test_redraw_empty_closed_bitmap(self):
+        data = bytearray(self._bmp_bytes(indexed=True))
+        struct.pack_into("<i", data, 18, 0)  # BMP width field
+        with BytesIO(data) as file:
+            bitmap = self.displayio.OnDiskBitmap(file)
+            display, tilegrid, backing = self._show(bitmap, tile_width=self._WIDTH)
+            self.assertTrue(display.refresh())
+            bitmap.deinit()
+            tilegrid.flip_x = True
+            self.assertTrue(display.refresh())
+            self.assertFalse(any(backing.buffer))
 
 
 class PrimaryDisplayTests(_DisplayTestCase):
