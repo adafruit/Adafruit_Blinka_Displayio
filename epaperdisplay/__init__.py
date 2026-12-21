@@ -282,11 +282,10 @@ class EPaperDisplay:
             raise RuntimeError("Refresh too soon")
 
     def _refresh(self) -> bool:
-        if self._refreshing and self._busy is not None:
-            if self._stop_sequence_offset or self._busy.value != self._busy_state:
-                self._complete_refresh()
-            else:
-                return False
+        if self._refreshing and self._refresh_ready_to_stop():
+            self._complete_refresh(wait_for_bus=False)
+        if self._refreshing:
+            return False
         if self._core.current_group is None:
             return True
         # Refresh at seconds per frame rate
@@ -353,6 +352,13 @@ class EPaperDisplay:
             self._ticks_disabled = True
             self._refreshing = False
 
+    def _refresh_ready_to_stop(self) -> bool:
+        if self._stop_sequence_offset:
+            return True
+        if self._busy is not None:
+            return self._busy.value != self._busy_state
+        return time.monotonic() * 1000 - self._core.last_refresh > self._refresh_time_ms
+
     def _release(self) -> None:
         """Release the display and free its resources"""
         refreshing = self._refreshing
@@ -377,19 +383,8 @@ class EPaperDisplay:
         if self._ticks_disabled:
             return
 
-        if self._refreshing:
-            refresh_done = False
-            if self._busy is not None:
-                busy = self._busy.value
-                refresh_done = busy != self._busy_state
-            else:
-                refresh_done = (
-                    time.monotonic() * 1000 - self._core.last_refresh
-                    > self._refresh_time_ms
-                )
-
-            if refresh_done or self._stop_sequence_offset:
-                self._complete_refresh(wait_for_bus=False)
+        if self._refreshing and self._refresh_ready_to_stop():
+            self._complete_refresh(wait_for_bus=False)
 
     def _get_refresh_areas(self) -> list[Area]:
         """Get a list of areas to be refreshed"""
@@ -532,26 +527,16 @@ class EPaperDisplay:
                 data_size = ((data_size & ~DELAY) << 8) + sequence[i + 2]
                 data = sequence[i + 3 : i + 3 + data_size]
 
-            deadline = time.monotonic() + 1.0
-            while True:
-                with self._core.transaction() as acquired:
-                    if acquired:
-                        self._core.send(
-                            DISPLAY_COMMAND,
-                            CHIP_SELECT_TOGGLE_EVERY_BYTE,
-                            bytes([command]),
-                        )
-                        if data_size > 0:
-                            self._core.send(
-                                DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data)
-                            )
-                        break
-                if not wait_for_bus:
+            with self._core.transaction(timeout=1 if wait_for_bus else 0) as acquired:
+                if not acquired:
+                    if wait_for_bus:
+                        raise RuntimeError("Could not acquire the e-paper display bus")
                     return i
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError("Could not acquire the e-paper display bus")
-                time.sleep(min(0.01, remaining))
+                self._core.send(
+                    DISPLAY_COMMAND, CHIP_SELECT_TOGGLE_EVERY_BYTE, bytes([command])
+                )
+                if data_size > 0:
+                    self._core.send(DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data))
             delay_time_ms = 0
             if delay:
                 data_size += 1

@@ -519,16 +519,27 @@ class MultiDisplayTests(unittest.TestCase):
         i2c = FakeI2C()
         bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
         existing = self.make_lcd(bus)
+        unlock = i2c.unlock
+        io_error = OSError("write failed")
+
+        def unlock_then_fail():
+            unlock()
+            raise RuntimeError("cleanup failed after unlock")
+
         for init_sequence, brightness_command in ((b"\x21\x00", None), (b"", 0x51)):
             with self.subTest(init_sequence=init_sequence):
-                with patch.object(i2c, "writeto", side_effect=OSError("write failed")):
-                    with self.assertRaisesRegex(OSError, "write failed"):
-                        self.make_lcd(
-                            bus,
-                            init_sequence,
-                            brightness_command=brightness_command,
-                            data_as_commands=True,
-                        )
+                with (
+                    patch.object(i2c, "writeto", side_effect=io_error),
+                    patch.object(i2c, "unlock", side_effect=unlock_then_fail),
+                    self.assertRaises(OSError) as raised,
+                ):
+                    self.make_lcd(
+                        bus,
+                        init_sequence,
+                        brightness_command=brightness_command,
+                        data_as_commands=True,
+                    )
+                self.assertIs(raised.exception, io_error)
                 self.assertFalse(i2c.locked)
                 self.assertEqual(self.displayio.displays, [existing])
         self.assertTrue(existing.refresh())
@@ -558,7 +569,9 @@ class MultiDisplayTests(unittest.TestCase):
     def test_epaper_stop_retries_busy(self):
         i2c = FakeI2C()
         bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
-        epaper = self._make_epaper(bus, stop_sequence=b"\x10\x00\x11\x00")
+        epaper = self._make_epaper(
+            bus, stop_sequence=b"\x10\x00\x11\x00", seconds_per_frame=0
+        )
         epaper.root_group = self.displayio.Group()
         lcd_i2c = FakeI2C()
         lcd_bus = self.i2cdisplaybus.I2CDisplayBus(lcd_i2c, device_address=0x3C)
@@ -594,7 +607,12 @@ class MultiDisplayTests(unittest.TestCase):
             self.assertEqual(i2c.writes.count(stop1), 1)
             self.assertNotIn(stop2, i2c.writes)
             self.assertTrue(epaper.busy)
-            refresh_displays()
-            self.assertEqual(i2c.writes.count(stop1), 1)
-            self.assertEqual(i2c.writes.count(stop2), 1)
-            self.assertFalse(epaper.busy)
+            # A manual refresh may follow a partial background stop even without
+            # a busy pin. It must finish that stop before starting a new frame.
+            epaper.root_group = self.displayio.Group()
+            epaper.refresh()
+            refresh = (0x3D, b"\x80\x12")
+            commands = [
+                report for report in i2c.writes if report in (refresh, stop1, stop2)
+            ]
+            self.assertEqual(commands, [refresh, stop1, stop2, refresh])

@@ -180,16 +180,11 @@ class BusDisplay:
             data_size = init_sequence[i + 1]
             delay = (data_size & DELAY) != 0
             data_size &= ~DELAY
-            deadline = time.monotonic() + 1.0
-            while not self._core.begin_transaction():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+            with self._core.transaction(timeout=1) as acquired:
+                if not acquired:
                     raise RuntimeError(
                         "Could not acquire the display bus during initialization"
                     )
-                time.sleep(min(0.01, remaining))
-
-            try:
                 if self._core.data_as_commands:
                     full_command = bytearray(data_size + 1)
                     full_command[0] = command
@@ -210,8 +205,6 @@ class BusDisplay:
                         CHIP_SELECT_UNTOUCHED,
                         init_sequence[i + 2 : i + 2 + data_size],
                     )
-            finally:
-                self._core.end_transaction()
             delay_time_ms = 10
             if delay:
                 data_size += 1
@@ -508,10 +501,10 @@ class BusDisplay:
             elif self._backlight_type == BACKLIGHT_IN_OUT:
                 self._backlight.value = value > 0.99
             elif self._brightness_command is not None:
-                if not self._core.begin_transaction():
-                    self._brightness = value
-                    return
-                try:
+                with self._core.transaction() as acquired:
+                    if not acquired:
+                        self._brightness = value
+                        return
                     if self._core.data_as_commands:
                         self._core.send(
                             DISPLAY_COMMAND,
@@ -529,8 +522,6 @@ class BusDisplay:
                             CHIP_SELECT_UNTOUCHED,
                             bytes([round(value * 255)]),
                         )
-                finally:
-                    self._core.end_transaction()
             self._brightness = value
         else:
             raise ValueError("Brightness must be between 0.0 and 1.0")

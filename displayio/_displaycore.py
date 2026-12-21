@@ -406,9 +406,16 @@ class _DisplayCore:
         self._end_transaction()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, timeout=0):
         """Yield whether the bus was acquired; release it even if a write fails."""
+        deadline = time.monotonic() + timeout if timeout else None
         acquired = self.begin_transaction()
+        while not acquired and deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.01, remaining))
+            acquired = self.begin_transaction()
         try:
             yield acquired
         except BaseException:
