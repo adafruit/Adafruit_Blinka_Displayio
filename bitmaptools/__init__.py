@@ -37,6 +37,33 @@ def _legacy_keywords(**aliases):
 
 # pylint: disable=invalid-name, too-many-arguments, too-many-locals, too-many-branches, too-many-statements
 # pylint: disable=too-many-lines
+@_legacy_keywords(bitmap="dest_bitmap")
+def replace_color(dest_bitmap: Bitmap, old_color: int, new_color: int) -> None:
+    """Replace every occurrence of a pixel value in a bitmap, in place.
+
+    :param displayio.Bitmap dest_bitmap: Bitmap to modify. Also accepted as
+        ``bitmap``, the keyword used by the CircuitPython binding.
+    :param int old_color: Pixel value to replace.
+    :param int new_color: Replacement pixel value.
+
+    Both values must fit the bitmap's allocated bits per pixel.
+    """
+    if not isinstance(dest_bitmap, Bitmap):
+        raise TypeError("dest_bitmap must be a Bitmap")
+    old_color = operator.index(old_color)
+    new_color = operator.index(new_color)
+    color_depth = 1 << dest_bitmap._bits_per_value  # pylint: disable=protected-access
+    if not (0 <= old_color < color_depth and 0 <= new_color < color_depth):
+        raise ValueError("color out of range")
+
+    if old_color == new_color:
+        return
+    for y in range(dest_bitmap.height):
+        for x in range(dest_bitmap.width):
+            if dest_bitmap[x, y] == old_color:
+                dest_bitmap[x, y] = new_color
+
+
 def fill_region(dest_bitmap: Bitmap, x1: int, y1: int, x2: int, y2: int, value: int):
     """Draws the color value into the destination bitmap within the
     rectangular region bounded by (x1,y1) and (x2,y2), exclusive.

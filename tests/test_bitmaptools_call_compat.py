@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Exercise CircuitPython and legacy Blinka bitmaptools calls and blend masks."""
+"""Exercise CircuitPython and legacy Blinka bitmaptools APIs."""
 
 import importlib
 import sys
@@ -25,6 +25,7 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
         ):
             cls.displayio = importlib.import_module("displayio")
             cls.bitmaptools = importlib.import_module("bitmaptools")
+            cls.bitmap_module = importlib.import_module("displayio._bitmap")
 
     def test_readinto_swap_aliases(self):
         data = bytes.fromhex("12 34 ab cd")
@@ -273,6 +274,85 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
                 self.assertEqual(dest[0], 187)
         with self.assertRaises(TypeError):
             self.bitmaptools.alphablend(*args, None)
+
+    def test_replace_color_layouts(self):
+        for width, count, old, new in ((17, 3, 1, 3), (3, 65536, 0xABCD, 0xFFFF)):
+            with self.subTest(count=count):
+                bitmap = self.displayio.Bitmap(width, 2, count)
+                matches = (0, width - 1, width, 2 * width - 1)
+                for index in matches:
+                    bitmap[index] = old
+                bitmap[1] = 2
+                expected = tuple(
+                    new if i in matches else 2 if i == 1 else 0
+                    for i in range(2 * width)
+                )
+                self.assertIsNone(self.bitmaptools.replace_color(bitmap, old, new))
+                self.assertEqual(tuple(bitmap[i] for i in range(2 * width)), expected)
+                self.assertIsNone(self.bitmaptools.replace_color(bitmap, old, 0))
+                self.assertEqual(tuple(bitmap[i] for i in range(2 * width)), expected)
+
+    def test_replace_color_keywords(self):
+        class PixelIndex:
+            def __index__(self):
+                return 2
+
+        bitmap = self.displayio.Bitmap(1, 1, 4)
+        self.bitmaptools.replace_color(bitmap=bitmap, old_color=0, new_color=1)
+        self.bitmaptools.replace_color(
+            dest_bitmap=bitmap, old_color=1, new_color=PixelIndex()
+        )
+        self.assertEqual(bitmap[0], 2)
+        with self.assertRaises(TypeError):
+            self.bitmaptools.replace_color(
+                dest_bitmap=bitmap, bitmap=bitmap, old_color=2, new_color=3
+            )
+        with self.assertRaises(TypeError):
+            self.bitmaptools.replace_color(
+                bitmap, bitmap=bitmap, old_color=2, new_color=3
+            )
+        self.assertEqual(bitmap[0], 2)
+
+    def test_replace_color_validation(self):
+        bitmap = self.displayio.Bitmap(2, 1, 3)
+        bitmap[0] = 1
+        for old, new, error in (
+            (-1, 2, ValueError),
+            (4, 2, ValueError),
+            (1, -1, ValueError),
+            (1, 4, ValueError),
+            (1.0, 2, TypeError),
+            (1, "2", TypeError),
+        ):
+            with self.subTest(old=old, new=new), self.assertRaises(error):
+                self.bitmaptools.replace_color(bitmap, old, new)
+            self.assertEqual((bitmap[0], bitmap[1]), (1, 0))
+        with self.assertRaises(TypeError):
+            self.bitmaptools.replace_color([1, 0], 1, 2)
+
+    def test_replace_color_refresh(self):
+        # pylint: disable=protected-access
+        bitmap = self.displayio.Bitmap(3, 2, 4)
+        bitmap[1, 1] = 1
+        self.bitmap_module._start_collection()
+        bitmap._get_refresh_areas([])
+        bitmap._finish_refresh()
+
+        self.bitmaptools.replace_color(bitmap, 1, 2)
+        areas = []
+        self.bitmap_module._start_collection()
+        bitmap._get_refresh_areas(areas)
+        self.assertTrue(
+            any(area.x1 <= 1 < area.x2 and area.y1 <= 1 < area.y2 for area in areas)
+        )
+        bitmap._finish_refresh()
+
+        self.assertIsNone(self.bitmaptools.replace_color(bitmap, 2, 2))
+        self.assertIsNone(self.bitmaptools.replace_color(bitmap, 3, 0))
+        areas.clear()
+        self.bitmap_module._start_collection()
+        bitmap._get_refresh_areas(areas)
+        self.assertEqual(areas, [])
 
     def test_boundary_fill_defaults(self):
         filtered = (3, 2, 1, 3, 2, 1)
