@@ -24,7 +24,7 @@ import sys
 from array import array
 from typing import Union, Optional, Tuple
 from circuitpython_typing import WriteableBuffer
-from ._bitmap import Bitmap
+from ._bitmap import Bitmap, _PACKED_SHIFT_XOR
 from ._colorconverter import ColorConverter
 from ._ondiskbitmap import OnDiskBitmap
 from ._palette import Palette
@@ -158,21 +158,18 @@ def _bitmap_values(bitmap, tile_x: int, tile_y: int, count: int) -> bytes:
     inside = min(count, width - tile_x)
     bits = bitmap._bits_per_value
     words = bitmap._data
+    data = memoryview(words).cast("B")
+    row_start = tile_y * bitmap._stride * words.itemsize
     if bits == 8:
-        start = tile_y * bitmap._stride * words.itemsize + tile_x
-        values = bytes(memoryview(words).cast("B")[start : start + inside])
+        values = bytes(data[row_start + tile_x : row_start + tile_x + inside])
     else:
-        # Big endian words list the values in order, first value in the high bits
-        shift = bitmap._x_shift
-        first = tile_y * bitmap._stride + (tile_x >> shift)
-        last = tile_y * bitmap._stride + ((tile_x + inside - 1) >> shift)
-        words = words[first : last + 1]
-        if words.itemsize > 4:
-            # array("L") on 64 bit hosts, of which the values use 32 bits
-            words = [word & 0xFFFFFFFF for word in words]
-        packed = struct.pack(f">{len(words)}I", *words)
-        skip = tile_x & bitmap._x_mask
-        values = b"".join(map(_UNPACK[bits].__getitem__, packed))
+        # Within a packed byte, the leftmost pixel occupies the highest bits.
+        values_per_byte = 8 // bits
+        first, skip = divmod(tile_x, values_per_byte)
+        end = first + (skip + inside + values_per_byte - 1) // values_per_byte
+        values = b"".join(
+            map(_UNPACK[bits].__getitem__, data[row_start + first : row_start + end])
+        )
         values = values[skip : skip + inside]
     if inside < count:
         values += bytes(count - inside)
@@ -377,7 +374,10 @@ def _fill_pixels_loop(
                 else:
                     pixel = (
                         words[tile_y * words_per_row + (tile_x >> values_shift)]
-                        >> (32 - ((tile_x & values_mask) + 1) * bits)
+                        >> (
+                            (32 - ((tile_x & values_mask) + 1) * bits)
+                            ^ _PACKED_SHIFT_XOR
+                        )
                     ) & bitmask
             if opaque[pixel]:
                 mask[offset >> 5] |= 1 << (offset & 31)
@@ -456,7 +456,10 @@ def _fill_pixels_packed(buffer, mask, colors, opaque, geometry, tilegrid, bitmap
                 else:
                     pixel = (
                         words[tile_y * words_per_row + (tile_x >> values_shift)]
-                        >> (32 - ((tile_x & values_mask) + 1) * bits)
+                        >> (
+                            (32 - ((tile_x & values_mask) + 1) * bits)
+                            ^ _PACKED_SHIFT_XOR
+                        )
                     ) & bitmask
             if not opaque[pixel]:
                 full_coverage = False
@@ -970,8 +973,9 @@ class TileGrid:
         self._full_change = True
         self._partial_change = True
         self._bitmap_width_in_tiles = bitmap_width // tile_width
-        self._tiles_in_bitmap = self._bitmap_width_in_tiles * (
-            bitmap_height // tile_height
+        self._bitmap_height_in_tiles = bitmap_height // tile_height
+        self._tiles_in_bitmap = (
+            self._bitmap_width_in_tiles * self._bitmap_height_in_tiles
         )
         self._needs_refresh = True
 
@@ -1090,7 +1094,7 @@ class TileGrid:
     ) -> bool:
         """Draw onto the image"""
         # pylint: disable=too-many-locals,too-many-branches,too-many-statements
-        # pylint: disable=too-many-return-statements
+        # pylint: disable=protected-access,too-many-return-statements
 
         # If no tiles are present we have no impact
         tiles = self._tiles
@@ -1100,6 +1104,15 @@ class TileGrid:
 
         if self._hidden_tilegrid or self._hidden_by_parent:
             return False
+
+        bitmap = self._bitmap
+        # A released backing can still be attached to the grid until the caller
+        # detaches or replaces it. It no longer contributes pixels.
+        if isinstance(bitmap, Bitmap) and bitmap._data is None:
+            return False
+        if bitmap.width <= 0 or bitmap.height <= 0:
+            return False
+
         overlap = Area()  # area, current_area, overlap
         if not area.compute_overlap(self._current_area, overlap):
             return False
@@ -1109,9 +1122,6 @@ class TileGrid:
         # else:
         #    print("Checking", area.x1, area.y1, area.x2, area.y2)
         #    print("Overlap", overlap.x1, overlap.y1, overlap.x2, overlap.y2)
-
-        if self._bitmap.width <= 0 or self._bitmap.height <= 0:
-            return False
 
         x_stride = 1
         y_stride = area.width()
@@ -1162,8 +1172,6 @@ class TileGrid:
             x_stride, y_stride = y_stride, x_stride
             x_shift, y_shift = y_shift, x_shift
 
-        bitmap = self._bitmap
-        # pylint: disable=protected-access
         # The table costs one lookup per entry it resolves, so smaller areas use the loop below.
         if _can_fill_pixels(colorspace, bitmap, self._pixel_shader) and (
             end_x - start_x
@@ -1304,11 +1312,9 @@ class TileGrid:
 
                 # We always want to read bitmap pixels by row first and then transpose into
                 # the destination buffer because most bitmaps are row associated.
-                if isinstance(self._bitmap, (Bitmap, OnDiskBitmap)):
-                    input_pixel.pixel = (
-                        self._bitmap._get_pixel(  # pylint: disable=protected-access
-                            input_pixel.tile_x, input_pixel.tile_y
-                        )
+                if isinstance(bitmap, (Bitmap, OnDiskBitmap)):
+                    input_pixel.pixel = bitmap._get_pixel(
+                        input_pixel.tile_x, input_pixel.tile_y
                     )
 
                 output_pixel.opaque = True
@@ -1691,8 +1697,8 @@ class TileGrid:
             )
 
         if (
-            new_bitmap.width != self.bitmap.width
-            or new_bitmap.height != self.bitmap.height
+            new_bitmap.width != self._bitmap_width_in_tiles * self._tile_width
+            or new_bitmap.height != self._bitmap_height_in_tiles * self._tile_height
         ):
             raise ValueError("New bitmap must be same size as old bitmap")
 

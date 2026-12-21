@@ -74,18 +74,18 @@ class FakeFramebuffer:
     # Shared protocol methods intentionally use the spelling expected by the display.
     # pylint: disable=too-few-public-methods
 
-    def __init__(self):
-        self.buffer = bytearray(8 * 4 * 2)
+    def __init__(self, width=8, height=4):
+        self._width = width
+        self._height = height
+        self.buffer = bytearray(width * height * 2)
         self.releases = 0
         self.swaps = 0
 
-    @staticmethod
-    def _get_width():
-        return 8
+    def _get_width(self):
+        return self._width
 
-    @staticmethod
-    def _get_height():
-        return 4
+    def _get_height(self):
+        return self._height
 
     def _get_bufinfo(self):
         return self.buffer
@@ -621,6 +621,60 @@ class MultiDisplayTests(_DisplayTestCase):
                 report for report in i2c.writes if report in (refresh, stop1, stop2)
             ]
             self.assertEqual(commands, [refresh, stop1, stop2, refresh])
+
+
+class BitmapSourceTests(_DisplayTestCase):
+    def _show_tilegrid(self, width, bitmap, **kwargs):
+        backing = FakeFramebuffer(width=width)
+        display = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)
+        palette = self.displayio.Palette(2)
+        palette[1] = 0xFFFFFF
+        tilegrid = self.displayio.TileGrid(bitmap, pixel_shader=palette, **kwargs)
+        group = self.displayio.Group()
+        group.append(tilegrid)
+        display.root_group = group
+        return display, tilegrid, backing
+
+    def test_packed_tile_offset(self):
+        # The odd widths exercise both per-pixel and whole-line reads starting
+        # inside a byte; the wide case also crosses several storage words.
+        for width in (3, 65):
+            with self.subTest(width=width):
+                bitmap = self.displayio.Bitmap(2 * width, 4, 2)
+                for y in range(4):
+                    for x in range(2 * width):
+                        bitmap[x, y] = int((x + 2 * y) % 5 in (0, 2))
+                display, _, backing = self._show_tilegrid(
+                    width, bitmap, tile_width=width, default_tile=1
+                )
+                self.assertTrue(display.refresh())
+                expected = [
+                    0xFFFF if (x + width + 2 * y) % 5 in (0, 2) else 0
+                    for y in range(4)
+                    for x in range(width)
+                ]
+                self.assertEqual(list(memoryview(backing.buffer).cast("H")), expected)
+                display.deinit()
+
+    def test_replace_closed_source(self):
+        bitmap = self.displayio.Bitmap(8, 4, 2)
+        bitmap.fill(1)
+        display, tilegrid, backing = self._show_tilegrid(8, bitmap)
+        self.assertTrue(display.refresh())
+        self.assertEqual(backing.buffer, b"\xff" * 64)
+
+        bitmap.deinit()
+        self.assertTrue(display.refresh())
+        self.assertEqual(backing.swaps, 2)
+        self.assertEqual(backing.buffer, bytes(64))
+
+        with self.assertRaises(ValueError):
+            tilegrid.bitmap = self.displayio.Bitmap(7, 4, 2)
+        replacement = self.displayio.Bitmap(8, 4, 2)
+        replacement.fill(1)
+        tilegrid.bitmap = replacement
+        self.assertTrue(display.refresh())
+        self.assertEqual(backing.buffer, b"\xff" * 64)
 
 
 class PrimaryDisplayTests(_DisplayTestCase):
