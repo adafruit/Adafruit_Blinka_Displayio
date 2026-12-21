@@ -546,22 +546,30 @@ def _ondisk_column_span(geometry, tilegrid, bitmap):
     return low, high
 
 
-def _ondisk_read_row(file, offset, length):
+def _ondisk_read_row(bitmap, offset, length):
     """Read exactly length bytes. A stream may return fewer than asked for without
     being at the end, so keep reading until it is full or the stream stops giving."""
+    # A borrowed stream's methods can call deinit() on the rendering thread.
+    # Missing bytes decode as color 0 in both row renderers.
+    # pylint: disable=protected-access
+    file = bitmap._file
+    if file is None:
+        return b""
     file.seek(offset)
+    if bitmap._file is None:
+        return b""
     data = file.read(length)
     if len(data) < length:
         chunks = [data]
         got = len(data)
-        while got < length:
+        while got < length and bitmap._file is not None:
             more = file.read(length - got)
             if not more:
                 break
             chunks.append(more)
             got += len(more)
         data = b"".join(chunks)
-    return data
+    return data if bitmap._file is not None else b""
 
 
 def _fill_pixels_ondisk(
@@ -584,7 +592,6 @@ def _fill_pixels_ondisk(
     width_in_tiles = tilegrid._width_in_tiles
     height_in_tiles = tilegrid._height_in_tiles
     bitmap_width_in_tiles = tilegrid._bitmap_width_in_tiles
-    file = bitmap._file
     data_offset = bitmap._data_offset
     file_stride = bitmap._stride
     width = bitmap._width
@@ -625,7 +632,7 @@ def _fill_pixels_ondisk(
                 file_row = height - tile_y - 1
                 if file_row != cached_row:
                     row_data = _ondisk_read_row(
-                        file, data_offset + file_row * file_stride + byte_lo, span
+                        bitmap, data_offset + file_row * file_stride + byte_lo, span
                     )
                     cached_row = file_row
                 if bits == 8:
@@ -692,7 +699,6 @@ def _fill_pixels_ondisk_rgb(
     width_in_tiles = tilegrid._width_in_tiles
     height_in_tiles = tilegrid._height_in_tiles
     bitmap_width_in_tiles = tilegrid._bitmap_width_in_tiles
-    file = bitmap._file
     data_offset = bitmap._data_offset
     file_stride = bitmap._stride
     width = bitmap._width
@@ -734,7 +740,7 @@ def _fill_pixels_ondisk_rgb(
                 file_row = height - tile_y - 1
                 if file_row != cached_row:
                     row_data = _ondisk_read_row(
-                        file, data_offset + file_row * file_stride + byte_lo, span
+                        bitmap, data_offset + file_row * file_stride + byte_lo, span
                     )
                     cached_row = file_row
                 if bits == 16:
@@ -1112,7 +1118,13 @@ class TileGrid:
         # detaches or replaces it. It no longer contributes pixels.
         if in_memory and bitmap._data is None:
             return False
-        if bitmap.width <= 0 or bitmap.height <= 0:
+        # An attached OnDiskBitmap still has geometry and draws color 0 after
+        # deinit(), even though its public properties are no longer available.
+        on_disk = isinstance(bitmap, OnDiskBitmap)
+        if on_disk and bitmap._file is None:
+            if self._bitmap_width_in_tiles <= 0 or self._bitmap_height_in_tiles <= 0:
+                return False
+        elif bitmap.width <= 0 or bitmap.height <= 0:
             return False
 
         overlap = Area()  # area, current_area, overlap
@@ -1323,10 +1335,13 @@ class TileGrid:
 
                 # We always want to read bitmap pixels by row first and then transpose into
                 # the destination buffer because most bitmaps are row associated.
-                if isinstance(bitmap, (Bitmap, OnDiskBitmap)):
+                if in_memory or (on_disk and bitmap._file is not None):
                     input_pixel.pixel = bitmap._get_pixel(
                         input_pixel.tile_x, input_pixel.tile_y
                     )
+                    # A subclass can release itself during the override.
+                    if on_disk and bitmap._file is None:
+                        input_pixel.pixel = 0
 
                 output_pixel.opaque = True
                 if self._pixel_shader is None:

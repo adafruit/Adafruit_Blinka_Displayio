@@ -18,7 +18,9 @@ displayio for Blinka
 
 """
 
+from contextlib import suppress
 from typing import Union, BinaryIO
+from ._bitmap import _raise_deinited
 from ._helpers import read_word
 from ._colorconverter import ColorConverter
 from ._colorspace import Colorspace
@@ -65,28 +67,36 @@ class OnDiskBitmap:
     """
 
     def __init__(self, file: Union[str, BinaryIO]) -> None:
-        # pylint: disable=too-many-locals, too-many-branches, too-many-statements
         """
         Create an OnDiskBitmap object with the given file.
 
-        :param file file: The name of the bitmap file. For backwards compatibility, a file opened
-            in binary mode may also be passed.
-
-        Older versions of CircuitPython required a file opened in binary mode. CircuitPython 7.0
-        modified OnDiskBitmap so that it takes a filename instead, and opens the file internally.
-        A future version of CircuitPython will remove the ability to pass in an opened file.
+        :param file file: The name of the bitmap file. The file stays open until
+            `deinit()` or garbage collection. Unlike CircuitPython 11, Blinka also
+            accepts a seekable file opened in binary mode for backwards compatibility.
+            The caller remains responsible for closing a file it supplies.
         """
 
-        if isinstance(file, str):
+        self._owns_file = isinstance(file, str)
+        if self._owns_file:
             file = open(file, "rb")  # pylint: disable=consider-using-with
 
+        try:
+            self._read_header(file)
+        except BaseException:
+            if self._owns_file:
+                with suppress(OSError):
+                    file.close()
+            raise
+        self._file = file
+
+    def _read_header(self, file: BinaryIO) -> None:
+        # pylint: disable=too-many-locals, too-many-branches, too-many-statements
         if not (file.readable() and file.seekable()):
             raise TypeError("file must be a file opened in byte mode")
 
         self._pixel_shader_base: Union[ColorConverter, Palette, None] = None
 
         try:
-            self._file = file
             file.seek(0)
             bmp_header = memoryview(file.read(138)).cast(
                 "H"
@@ -141,9 +151,8 @@ class OnDiskBitmap:
                         raise ValueError("Unable to read color palette data")
 
                     for i in range(number_of_colors):
-                        palette._set_color(
-                            i, palette_data[i]
-                        )  # pylint: disable=protected-access
+                        # pylint: disable-next=protected-access
+                        palette._set_color(i, palette_data[i])
                 else:
                     palette._set_color(0, 0x000000)  # pylint: disable=protected-access
                     palette._set_color(1, 0xFFFFFF)  # pylint: disable=protected-access
@@ -176,6 +185,31 @@ class OnDiskBitmap:
         except IOError as error:
             raise OSError from error
 
+    def deinit(self) -> None:
+        """Release the file, closing it if this bitmap opened it.
+
+        The bitmap can no longer be used. Areas of an attached TileGrid that redraw
+        afterwards use color 0 through the grid's pixel shader. Remove the grid first
+        to avoid this.
+        """
+        # Import at call time: the registry imports Group, which imports TileGrid.
+        # pylint: disable-next=import-outside-toplevel, cyclic-import
+        from ._lifecycle import _lock
+
+        with _lock:
+            file = self._file
+            self._file = None
+            if file is not None and self._owns_file:
+                file.close()
+
+    def __enter__(self) -> "OnDiskBitmap":
+        """Return this bitmap for use in a context manager."""
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Deinitialize when leaving the context."""
+        self.deinit()
+
     @property
     def width(self) -> int:
         """
@@ -184,6 +218,8 @@ class OnDiskBitmap:
         :type: int
         """
 
+        if self._file is None:
+            _raise_deinited()
         return self._width
 
     @property
@@ -194,6 +230,8 @@ class OnDiskBitmap:
         :type: int
         """
 
+        if self._file is None:
+            _raise_deinited()
         return self._height
 
     @property
@@ -206,10 +244,13 @@ class OnDiskBitmap:
         :type: Union[ColorConverter, Palette]
         """
 
+        if self._file is None:
+            _raise_deinited()
         return self._pixel_shader_base
 
     def _get_pixel(self, x: int, y: int) -> int:
-        if not (0 <= x < self.width and 0 <= y < self.height):
+        file = self._file
+        if file is None or not (0 <= x < self.width and 0 <= y < self.height):
             return 0
 
         bytes_per_pixel = (
@@ -229,10 +270,9 @@ class OnDiskBitmap:
                 + x // pixels_per_byte
             )
 
-        self._file.seek(location)
-
-        pixel_data = self._file.read(bytes_per_pixel)
-        if len(pixel_data) == bytes_per_pixel:
+        file.seek(location)
+        pixel_data = file.read(bytes_per_pixel) if self._file is not None else b""
+        if self._file is not None and len(pixel_data) == bytes_per_pixel:
             if bytes_per_pixel == 1:
                 offset = (x % pixels_per_byte) * self._bits_per_pixel
                 mask = (1 << self._bits_per_pixel) - 1
