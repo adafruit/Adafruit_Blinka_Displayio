@@ -18,7 +18,9 @@ busdisplay for Blinka
 """
 
 import time
-from typing import Optional
+from contextlib import suppress
+from operator import index
+from typing import Optional, TYPE_CHECKING, Union
 import digitalio
 import microcontroller
 from circuitpython_typing import WriteableBuffer, ReadableBuffer
@@ -28,6 +30,7 @@ from displayio._group import Group, circuitpython_splash
 from displayio._lifecycle import (
     allocate_display,
     check_active,
+    cleanup_all,
     deinit_display,
     requires_active,
     synchronized,
@@ -46,8 +49,25 @@ from displayio._constants import (
 )
 from ._displaybus import _DisplayBus
 
+if TYPE_CHECKING:
+    from pwmio import PWMOut
+
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
+
+
+def _supplied_backlight_type(backlight) -> Optional[int]:
+    if backlight is None:
+        return None
+    if isinstance(backlight, digitalio.DigitalInOut):
+        return BACKLIGHT_IN_OUT
+    try:
+        from pwmio import PWMOut  # pylint: disable=import-outside-toplevel
+    except (ImportError, NotImplementedError):
+        PWMOut = None
+    if PWMOut is not None and isinstance(backlight, PWMOut):
+        return BACKLIGHT_PWM
+    raise TypeError("backlight must be a DigitalInOut, PWMOut, or None")
 
 
 class BusDisplay:
@@ -81,6 +101,7 @@ class BusDisplay:
         set_row_command: int = 0x2B,
         write_ram_command: int = 0x2C,
         backlight_pin: Optional[microcontroller.Pin] = None,
+        backlight: Optional[Union[digitalio.DigitalInOut, "PWMOut"]] = None,
         brightness_command: Optional[int] = None,
         brightness: float = 1.0,
         single_byte_bounds: bool = False,
@@ -89,6 +110,7 @@ class BusDisplay:
         native_frames_per_second: int = 60,
         backlight_on_high: bool = True,
         SH1107_addressing: bool = False,
+        backlight_pwm_frequency: int = 100,
     ):
         # pylint: disable=too-many-locals,invalid-name, too-many-branches
         """Create a Display object on the given display bus (`fourwire.FourWire` or
@@ -119,6 +141,13 @@ class BusDisplay:
 
         The initialization sequence should always leave the display memory access inline with
         the scan of the display to minimize tearing artifacts.
+
+        :param microcontroller.Pin backlight_pin: Pin used to create a backlight output.
+        :param backlight: Existing PWMOut or output-configured DigitalInOut, instead of a
+            backlight pin. The caller owns the object and must keep it active.
+        :param int backlight_pwm_frequency: Frequency for PWM created from a pin. Ignored
+            for an existing backlight. Blinka retains its 100 Hz default for compatibility
+            with software PWM backends.
         """
 
         if rotation % 90 != 0:
@@ -126,6 +155,21 @@ class BusDisplay:
 
         if SH1107_addressing and color_depth != 1:
             raise ValueError("color_depth must be 1 when SH1107_addressing is True")
+
+        if backlight_pin is not None:
+            if backlight is not None:
+                raise ValueError("Specify either backlight_pin or backlight, not both")
+            backlight_pwm_frequency = index(backlight_pwm_frequency)
+            if backlight_pwm_frequency <= 0:
+                raise ValueError("backlight_pwm_frequency must be positive")
+        backlight_type = _supplied_backlight_type(backlight)
+        if backlight is not None:
+            check_active(backlight)
+        if (
+            backlight_type == BACKLIGHT_IN_OUT
+            and backlight.direction is not digitalio.Direction.OUTPUT
+        ):
+            raise ValueError("backlight DigitalInOut must be configured as an output")
 
         # Turn off auto-refresh as we init
         self._auto_refresh = False
@@ -219,25 +263,35 @@ class BusDisplay:
         self._refresh_thread = None
         self._colorconverter = ColorConverter()
 
-        self._backlight_type = None
-        if backlight_pin is not None:
-            try:
-                from pwmio import PWMOut  # pylint: disable=import-outside-toplevel
+        self._backlight_type = backlight_type
+        self._backlight = backlight
+        self._owns_backlight = False
+        try:
+            if backlight_pin is not None:
+                self._init_backlight(backlight_pin, backlight_pwm_frequency)
+            self.brightness = brightness
+            self.auto_refresh = auto_refresh
+            allocate_display(self)
+        except BaseException:
+            # Don't mask the original initialization error, or tear down the
+            # caller's backlight or display bus.
+            with suppress(BaseException):
+                self._release_backlight()
+            raise
 
-                # 100Hz looks decent and doesn't keep the CPU too busy
-                self._backlight = PWMOut(backlight_pin, frequency=100, duty_cycle=0)
-                self._backlight_type = BACKLIGHT_PWM
-            except (ImportError, NotImplementedError):
-                # PWMOut not implemented on this platform
-                pass
-            if self._backlight_type is None:
-                self._backlight_type = BACKLIGHT_IN_OUT
-                self._backlight = digitalio.DigitalInOut(backlight_pin)
-                self._backlight.switch_to_output()
-        self.brightness = brightness
-        self.auto_refresh = auto_refresh
+    def _init_backlight(self, pin, frequency):
+        try:
+            from pwmio import PWMOut  # pylint: disable=import-outside-toplevel
 
-        allocate_display(self)
+            self._backlight = PWMOut(pin, frequency=frequency, duty_cycle=0)
+        except (ImportError, NotImplementedError):
+            self._backlight = digitalio.DigitalInOut(pin)
+            self._backlight_type = BACKLIGHT_IN_OUT
+            self._owns_backlight = True
+            self._backlight.switch_to_output()
+        else:
+            self._backlight_type = BACKLIGHT_PWM
+            self._owns_backlight = True
 
     def _send_pixels(self, pixels):
         if not self._core.data_as_commands:
@@ -447,18 +501,22 @@ class BusDisplay:
     def deinit(self) -> None:
         """Release this display and its display bus if no other display uses it.
 
-        The SPI or I2C object passed to the display bus remains open.
+        A supplied backlight and the SPI or I2C object passed to the display
+        bus remain open.
         """
         deinit_display(self)
 
     def _release(self) -> None:
         """Release the display and free its resources"""
         self._auto_refresh = False
-        self._core.release_display_core()
-        if self._backlight_type is not None:
-            backlight = self._backlight
-            self._backlight = None
-            self._backlight_type = None
+        cleanup_all((self._core.release_display_core, self._release_backlight))
+
+    def _release_backlight(self):
+        backlight, owned = self._backlight, self._owns_backlight
+        self._backlight = None
+        self._backlight_type = None
+        self._owns_backlight = False
+        if owned:
             backlight.deinit()
 
     def _reset(self) -> None:
@@ -483,6 +541,12 @@ class BusDisplay:
 
     @property
     @requires_active
+    def backlight(self) -> Optional[Union[digitalio.DigitalInOut, "PWMOut"]]:
+        """The supplied backlight object, or None when absent or created from a pin."""
+        return None if self._owns_backlight else self._backlight
+
+    @property
+    @requires_active
     def brightness(self) -> float:
         """The brightness of the display as a float. 0.0 is off and 1.0 is full `brightness`."""
         return self._brightness
@@ -495,7 +559,7 @@ class BusDisplay:
                 value = 1.0 - value
 
             if self._backlight_type == BACKLIGHT_PWM:
-                self._backlight.duty_cycle = value * 0xFFFF
+                self._backlight.duty_cycle = int(value * 0xFFFF)
             elif self._backlight_type == BACKLIGHT_IN_OUT:
                 self._backlight.value = value > 0.99
             elif self._brightness_command is not None:
