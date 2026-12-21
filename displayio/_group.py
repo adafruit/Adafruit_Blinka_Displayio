@@ -65,7 +65,7 @@ class Group:
         self._item_removed = False
         self._dirty_area = Area(0, 0, 0, 0)
         self._removed_areas = []
-        self._absolute_transform = TransformStruct(0, 0, 1, 1, 1, False, False, False)
+        self._absolute_transform = TransformStruct(display_active=False)
         self._set_scale(scale)  # Set the scale via the setter
 
     def _update_transform(self, parent_transform):
@@ -88,7 +88,18 @@ class Group:
             self._absolute_transform.mirror_x = parent_transform.mirror_x
             self._absolute_transform.mirror_y = parent_transform.mirror_y
             self._absolute_transform.scale = parent_transform.scale * self._scale
+            self._absolute_transform.display_active = parent_transform.display_active
+        else:
+            self._clear_display_activity()
         self._update_child_transforms()
+
+    def _clear_display_activity(self):
+        # Descendants still belong to this group, but their cached transforms
+        # no longer describe display coordinates.
+        self._absolute_transform.display_active = False
+        for layer in self._layers:
+            if isinstance(layer, Group):
+                layer._clear_display_activity()  # pylint: disable=protected-access
 
     def _update_child_transforms(self):
         # pylint: disable=protected-access

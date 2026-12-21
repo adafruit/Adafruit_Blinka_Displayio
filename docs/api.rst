@@ -36,6 +36,17 @@ palette alone does not schedule a redraw of tiles using the mapper.
     :members:
     :special-members: __getitem__, __setitem__
 
+Vector shape hit testing
+------------------------
+
+``vectorio.Circle``, ``vectorio.Rectangle``, and ``vectorio.Polygon`` provide
+``contains(x, y)`` for testing whether a display pixel falls inside the
+shape. Pass two integer display coordinates, not coordinates relative to a
+parent group. Hidden shapes and transparent colors still count as hits.
+Use a separate shape instance for each group, as in CircuitPython.
+For polygons, reassign ``points`` after editing the vertices so that the drawn
+area is updated too.
+
 Primary display
 ---------------
 

@@ -196,6 +196,7 @@ class _DisplayCore:
 
         if self.current_group is not None:
             self.current_group._in_group = False
+            self.current_group._clear_display_activity()
 
         if root_group is not None:
             root_group._update_transform(self.transform)
@@ -234,6 +235,7 @@ class _DisplayCore:
 
         if self.current_group is not None:
             self.current_group._in_group = False
+            self.current_group._clear_display_activity()
             self.current_group = None
 
     def fill_area(
