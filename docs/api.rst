@@ -8,6 +8,34 @@
 .. automodule:: displayio
     :members: Bitmap, ColorConverter, Group, OnDiskBitmap, Palette, TileGrid
 
+Per-tile color mapping
+----------------------
+
+Use a ``TilePaletteMapper`` as a ``TileGrid`` pixel shader to recolor tiles
+independently, even when they use the same source tile. Assign a mapping after
+attaching the mapper to its grid:
+
+.. code-block:: python
+
+    import displayio
+    import tilepalettemapper
+
+    bitmap = displayio.Bitmap(8, 8, 2)
+    bitmap.fill(1)
+    palette = displayio.Palette(3)
+    palette[1] = 0xFF0000
+    palette[2] = 0x0000FF
+    mapper = tilepalettemapper.TilePaletteMapper(palette, 2)
+    grid = displayio.TileGrid(bitmap, pixel_shader=mapper, width=2)
+    mapper[1, 0] = [0, 2]  # The second tile is blue; the first is still red.
+
+Assigning a mapping schedules a redraw of the affected tile. Editing the wrapped
+palette alone does not schedule a redraw of tiles using the mapper.
+
+.. autoclass:: tilepalettemapper.TilePaletteMapper
+    :members:
+    :special-members: __getitem__, __setitem__
+
 Primary display
 ---------------
 

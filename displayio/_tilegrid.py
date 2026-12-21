@@ -28,6 +28,7 @@ from ._bitmap import Bitmap, _PACKED_SHIFT_XOR
 from ._colorconverter import ColorConverter
 from ._ondiskbitmap import OnDiskBitmap
 from ._palette import Palette
+from ._tilepalettemapper import TilePaletteMapper
 from ._structs import (
     InputPixelStruct,
     OutputPixelStruct,
@@ -908,7 +909,7 @@ class TileGrid:
         self,
         bitmap: Union[Bitmap, OnDiskBitmap],
         *,
-        pixel_shader: Union[ColorConverter, Palette],
+        pixel_shader: Optional[Union[ColorConverter, Palette, TilePaletteMapper]],
         width: int = 1,
         height: int = 1,
         tile_width: Optional[int] = None,
@@ -931,7 +932,7 @@ class TileGrid:
         bitmap_height = bitmap.height
 
         if pixel_shader is not None and not isinstance(
-            pixel_shader, (ColorConverter, Palette)
+            pixel_shader, (ColorConverter, Palette, TilePaletteMapper)
         ):
             raise ValueError("Unsupported Pixel Shader type")
         self._pixel_shader = pixel_shader
@@ -985,6 +986,8 @@ class TileGrid:
             self._bitmap_width_in_tiles * self._bitmap_height_in_tiles
         )
         self._needs_refresh = True
+        if isinstance(pixel_shader, TilePaletteMapper):
+            pixel_shader._bind(self)  # pylint: disable=protected-access
 
     def _update_transform(self, absolute_transform):
         """Update the parent transform and child transforms"""
@@ -1354,6 +1357,10 @@ class TileGrid:
                     self._pixel_shader._convert(  # pylint: disable=protected-access
                         colorspace, input_pixel, output_pixel
                     )
+                elif isinstance(self._pixel_shader, TilePaletteMapper):
+                    self._pixel_shader._get_color(
+                        colorspace, input_pixel, output_pixel, tile_location
+                    )
 
                 # A custom shader can call deinit() on the rendering thread
                 # itself. Stop sampling the closed bitmap in this frame.
@@ -1457,7 +1464,12 @@ class TileGrid:
             refresh_area = bitmap_areas[-1]
             # Special case a TileGrid that shows a full bitmap and use its
             # dirty area. Copy it to ours so we can transform it.
-            if self._tiles_in_bitmap == 1:
+            # A mapper's own tile changes must not be overwritten by a bitmap
+            # change. The bitmap's dirty area also applies to every repeated tile.
+            mapper_needs_full_refresh = isinstance(
+                self._pixel_shader, TilePaletteMapper
+            ) and (self._partial_change or len(self._tiles) > 1)
+            if self._tiles_in_bitmap == 1 and not mapper_needs_full_refresh:
                 refresh_area.copy_into(self._dirty_area)
                 self._partial_change = True
             else:
@@ -1581,8 +1593,11 @@ class TileGrid:
         self._full_change = True
 
     def _set_tile(self, x: int, y: int, tile_index: int) -> None:
-        self._needs_refresh = True
         self._tiles[y * self._width_in_tiles + x] = tile_index
+        self._mark_tile_dirty(x, y)
+
+    def _mark_tile_dirty(self, x: int, y: int) -> None:
+        self._needs_refresh = True
         temp_area = Area()
         if not self._partial_change:
             tile_area = self._dirty_area
@@ -1702,19 +1717,25 @@ class TileGrid:
             self._moved = True
 
     @property
-    def pixel_shader(self) -> Union[ColorConverter, Palette]:
+    def pixel_shader(
+        self,
+    ) -> Optional[Union[ColorConverter, Palette, TilePaletteMapper]]:
         """The pixel shader of the tilegrid."""
         return self._pixel_shader
 
     @pixel_shader.setter
-    def pixel_shader(self, new_pixel_shader: Union[ColorConverter, Palette]) -> None:
-        if not isinstance(new_pixel_shader, ColorConverter) and not isinstance(
-            new_pixel_shader, Palette
+    def pixel_shader(
+        self, new_pixel_shader: Union[ColorConverter, Palette, TilePaletteMapper]
+    ) -> None:
+        if not isinstance(
+            new_pixel_shader, (ColorConverter, Palette, TilePaletteMapper)
         ):
             raise TypeError(
-                "Unsupported Type: new_pixel_shader must be ColorConverter or Palette"
+                "new_pixel_shader must be a ColorConverter, Palette, or TilePaletteMapper"
             )
 
+        if isinstance(new_pixel_shader, TilePaletteMapper):
+            new_pixel_shader._bind(self)  # pylint: disable=protected-access
         self._pixel_shader = new_pixel_shader
         self._full_change = True
         self._needs_refresh = True
