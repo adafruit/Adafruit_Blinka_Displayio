@@ -13,7 +13,7 @@ from types import ModuleType
 from unittest.mock import patch
 
 
-class BitmaptoolsCallCompatTests(unittest.TestCase):
+class _BitmaptoolsTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         typing_stub = ModuleType("circuitpython_typing")
@@ -27,6 +27,153 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
             cls.bitmaptools = importlib.import_module("bitmaptools")
             cls.bitmap_module = importlib.import_module("displayio._bitmap")
 
+
+class BitmaptoolsDitherTests(_BitmaptoolsTestCase):
+    def test_dither_colorspace_alias(self):
+        source = self.displayio.Bitmap(1, 1, 256)
+        source[0, 0] = 255
+        colorspace = self.displayio.Colorspace.L8
+        for args, kwargs in (
+            ((), {"source_colorspace": colorspace}),
+            ((), {"colorspace": colorspace}),
+            ((colorspace,), {}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                dest = self.displayio.Bitmap(1, 1, 65536)
+                self.bitmaptools.dither(dest, source, *args, **kwargs)
+                self.assertEqual(dest[0, 0], 65535)
+
+        with self.assertRaises(TypeError):
+            self.bitmaptools.dither(
+                dest, source, source_colorspace=colorspace, colorspace=colorspace
+            )
+
+    def test_dither_rectangular(self):
+        # Golden rows from the CircuitPython 11.0.0 shared C dither routine.
+        rows = (
+            (116, 125, 129, 144, 152, 112, 127),
+            (121, 140, 131, 123, 119, 126, 136),
+            (141, 118, 128, 149, 126, 143, 119),
+            (117, 160, 103, 155, 109, 138, 148),
+        )
+        source = self.displayio.Bitmap(7, 4, 256)
+        for y, row in enumerate(rows):
+            for x, pixel in enumerate(row):
+                source[x, y] = pixel
+        algorithms = self.bitmaptools.DitherAlgorithm
+        for algorithm, expected in (
+            (algorithms.Atkinson, ("0110101", "0010010", "1001110", "1101001")),
+            (algorithms.FloydStenberg, ("0101010", "1010101", "0101010", "0101011")),
+        ):
+            with self.subTest(algorithm=algorithm):
+                dest = self.displayio.Bitmap(7, 4, 2)
+                self.assertIsNone(
+                    self.bitmaptools.dither(
+                        dest, source, self.displayio.Colorspace.L8, algorithm
+                    )
+                )
+                self.assertEqual(
+                    tuple(dest[i] for i in range(28)),
+                    tuple(map(int, "".join(expected))),
+                )
+
+    def test_dither_wide_packed(self):
+        source = self.displayio.Bitmap(35, 3, 256)
+        dest = self.displayio.Bitmap(35, 3, 2)
+        for i in range(105):
+            source[i] = (i * 59 + 97) % 256
+            dest[i] = 1
+        expected = (
+            "01100111010100110011101010011001110"
+            "01101010001110110101000110101010100"
+            "11100110111001010011011100111001101"
+        )
+        self.bitmaptools.dither(
+            dest,
+            source,
+            self.displayio.Colorspace.L8,
+            self.bitmaptools.DitherAlgorithm.FloydStenberg,
+        )
+        self.assertEqual(tuple(dest[i] for i in range(105)), tuple(map(int, expected)))
+
+    def test_dither_rgb565_formats(self):
+        pixels = (
+            0x0025,
+            0x07E0,
+            0x4BD0,
+            0x61D8,
+            0xD273,
+            0xF800,
+            0x001F,
+            0x9B65,
+            0x8E06,
+            0xE132,
+            0xECA6,
+            0x53AB,
+        )
+        spaces = self.displayio.Colorspace
+        for colorspace, expected in (
+            (spaces.RGB565, "010000011010"),
+            (spaces.BGR565, "010000001011"),
+            (spaces.RGB565_SWAPPED, "000010110010"),
+            (spaces.BGR565_SWAPPED, "000010111010"),
+        ):
+            with self.subTest(colorspace=colorspace):
+                source = self.displayio.Bitmap(4, 3, 65536)
+                dest = self.displayio.Bitmap(4, 3, 65536)
+                for i, pixel in enumerate(pixels):
+                    source[i] = pixel
+                self.bitmaptools.dither(dest, source, colorspace)
+                self.bitmaptools.dither(source, source, colorspace)
+                expected_pixels = tuple(65535 * int(pixel) for pixel in expected)
+                self.assertEqual(tuple(dest[i] for i in range(12)), expected_pixels)
+                self.assertEqual(tuple(source[i] for i in range(12)), expected_pixels)
+
+    def test_dither_one_pixel_wide(self):
+        # A 1-pixel row still carries the horizontal weighted error to the next row.
+        # The value counts round up to 8-bit input and 16-bit output storage.
+        source = self.displayio.Bitmap(1, 3, 129)
+        dest = self.displayio.Bitmap(1, 3, 257)
+        for i, pixel in enumerate((177, 153, 107)):
+            source[i] = pixel
+        self.bitmaptools.dither(
+            dest,
+            source,
+            self.displayio.Colorspace.L8,
+            self.bitmaptools.DitherAlgorithm.FloydStenberg,
+        )
+        self.assertEqual(tuple(dest[i] for i in range(3)), (65535, 0, 65535))
+
+    def test_dither_validation(self):
+        bitmap = self.displayio.Bitmap
+        spaces = self.displayio.Colorspace
+        dest = bitmap(2, 1, 65536)
+        dest[0], dest[1] = 1234, 5678
+        source = bitmap(2, 1, 256)
+        algorithm = self.bitmaptools.DitherAlgorithm.Atkinson
+        for bad_source, space, mode in (
+            (object(), spaces.L8, algorithm),
+            (bitmap(1, 1, 256), spaces.L8, algorithm),
+            (bitmap(2, 2, 256), spaces.L8, algorithm),
+            (bitmap(2, 1, 65536), spaces.L8, algorithm),
+            (source, spaces.RGB565, algorithm),
+            (source, spaces.RGB888, algorithm),
+            (source, spaces.L8, "unknown"),
+        ):
+            with self.subTest(space=space, mode=mode), self.assertRaises(TypeError):
+                self.bitmaptools.dither(dest, bad_source, space, mode)
+            self.assertEqual((dest[0], dest[1]), (1234, 5678))
+
+        bad_dest = bitmap(2, 1, 256)
+        bad_dest[0], bad_dest[1] = 42, 43
+        with self.assertRaises(TypeError):
+            self.bitmaptools.dither(bad_dest, source, spaces.L8)
+        self.assertEqual((bad_dest[0], bad_dest[1]), (42, 43))
+        with self.assertRaises(TypeError):
+            self.bitmaptools.dither(object(), source, spaces.L8)
+
+
+class BitmaptoolsCallCompatTests(_BitmaptoolsTestCase):
     def test_readinto_swap_aliases(self):
         data = bytes.fromhex("12 34 ab cd")
         for args, kwargs in (
@@ -47,25 +194,6 @@ class BitmaptoolsCallCompatTests(unittest.TestCase):
                 2,
                 swap_bytes_in_element=False,
                 swap_bytes=True,
-            )
-
-    def test_dither_colorspace_alias(self):
-        source = self.displayio.Bitmap(1, 1, 256)
-        source[0, 0] = 255
-        colorspace = self.displayio.Colorspace.L8
-        for args, kwargs in (
-            ((), {"source_colorspace": colorspace}),
-            ((), {"colorspace": colorspace}),
-            ((colorspace,), {}),
-        ):
-            with self.subTest(args=args, kwargs=kwargs):
-                dest = self.displayio.Bitmap(1, 1, 65536)
-                self.bitmaptools.dither(dest, source, *args, **kwargs)
-                self.assertEqual(dest[0, 0], 65535)
-
-        with self.assertRaises(TypeError):
-            self.bitmaptools.dither(
-                dest, source, source_colorspace=colorspace, colorspace=colorspace
             )
 
     def test_alphablend_defaults(self):

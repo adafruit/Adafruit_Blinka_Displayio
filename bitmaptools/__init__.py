@@ -892,8 +892,8 @@ def dither(
 ):
     """Convert the input image into a 2-level output image using the given dither algorithm.
 
-    :param bitmap dest_bitmap: Destination bitmap.  It must have
-      a value_count of 2 or 65536.  The stored values are 0 and the maximum pixel value.
+    :param bitmap dest_bitmap: Destination bitmap, the same size as the source.
+      Use a 1-bit bitmap for output values 0 and 1, or a 16-bit bitmap for 0 and 65535.
     :param bitmap source_bitmap: Source bitmap that contains the
       graphical region to be dithered. Use an 8-bit bitmap for ``L8``
       or a 16-bit bitmap for RGB/BGR colorspaces.
@@ -901,143 +901,89 @@ def dither(
       are ``L8``, ``RGB565``, ``BGR565``, ``RGB565_SWAPPED``, and ``BGR565_SWAPPED``.
     :param algorithm: The dither algorithm to use, one of the `DitherAlgorithm` values.
     """
-    SWAP_BYTES = 1 << 0
-    SWAP_RB = 1 << 1
-    height, width = dest_bitmap.width, dest_bitmap.height
+    if not isinstance(dest_bitmap, Bitmap) or not isinstance(source_bitmap, Bitmap):
+        raise TypeError("destination and source must be Bitmaps")
+    width, height = dest_bitmap.width, dest_bitmap.height
+    if (source_bitmap.width, source_bitmap.height) != (width, height):
+        raise TypeError("bitmap sizes must match")
+    dest_bits = dest_bitmap._bits_per_value  # pylint: disable=protected-access
+    if dest_bits not in (1, 16):
+        raise TypeError("destination bitmap must have 1 or 16 bits per pixel")
+
+    is_l8 = source_colorspace is Colorspace.L8
+    if not is_l8 and source_colorspace not in (
+        Colorspace.RGB565,
+        Colorspace.BGR565,
+        Colorspace.RGB565_SWAPPED,
+        Colorspace.BGR565_SWAPPED,
+    ):
+        raise TypeError("unsupported colorspace for dither")
+    source_bits = source_bitmap._bits_per_value  # pylint: disable=protected-access
+    if source_bits != (8 if is_l8 else 16):
+        raise TypeError("source bitmap depth must match the colorspace")
+    try:
+        algorithm_info = DitherAlgorithm.algorithm_map[algorithm]
+    except (KeyError, TypeError) as error:
+        raise TypeError("algorithm must be a DitherAlgorithm") from error
+
+    white = (1 << dest_bits) - 1
     swap_bytes = source_colorspace in (
         Colorspace.RGB565_SWAPPED,
         Colorspace.BGR565_SWAPPED,
     )
     swap_rb = source_colorspace in (Colorspace.BGR565, Colorspace.BGR565_SWAPPED)
-    algorithm_info = DitherAlgorithm.algorithm_map[algorithm]
     mx = algorithm_info["mx"]
-    count = algorithm_info["count"]
-    terms = algorithm_info["terms"]
+    terms = [(term["dx"], term["dy"], term["dl"]) for term in algorithm_info["terms"]]
     dl = algorithm_info["dl"]
 
-    swap = 0
-    if swap_bytes:
-        swap |= SWAP_BYTES
+    # The extra columns let diffusion at the edges land outside the image.
+    rows = [[0] * (width + 2 * mx) for _ in range(3)]
 
-    if swap_rb:
-        swap |= SWAP_RB
-
-    # Create row data arrays (3 rows with padding on both sides)
-    rowdata = [[0] * (width + 2 * mx) for _ in range(3)]
-    rows = [rowdata[0][mx:], rowdata[1][mx:], rowdata[2][mx:]]
-
-    # Output array for one row at a time (padded to multiple of 32)
-    out = [False] * (((width + 31) // 32) * 32)
-
-    # Helper function to fill a row with luminance data
-    def fill_row(bitmap, swap, luminance_data, y, mx):
-        if y >= bitmap.height:
+    def fill_row(row, y):
+        if y >= height:
             return
-
-        # Zero out padding area
         for i in range(mx):
-            luminance_data[-mx + i] = 0
-            luminance_data[bitmap.width + i] = 0
-
-        if bitmap._bits_per_value == 8:  # pylint: disable=protected-access
-            for x in range(bitmap.width):
-                luminance_data[x] = bitmap[x, y]
-        else:
-            for x in range(bitmap.width):
-                pixel = bitmap[x, y]
-                if swap & SWAP_BYTES:
-                    # Swap bytes (equivalent to __builtin_bswap16)
-                    pixel = ((pixel & 0xFF) << 8) | ((pixel >> 8) & 0xFF)
-
-                r = (pixel >> 8) & 0xF8
-                g = (pixel >> 3) & 0xFC
-                b = (pixel << 3) & 0xF8
-
-                if swap & SWAP_BYTES:
-                    r, b = b, r
-
-                # Calculate luminance using same formula as C version
-                luminance_data[x] = (r * 78 + g * 154 + b * 29) // 256
-
-    # Helper function to write pixels to destination bitmap
-    def write_pixels(bitmap, y, data):
-        if bitmap._bits_per_value == 1:  # pylint: disable=protected-access
-            for i in range(0, bitmap.width, 32):
-                # Pack 32 bits into an integer
-                p = 0
-                for j in range(min(32, bitmap.width - i)):
-                    p = p << 1
-                    if data[i + j]:
-                        p |= 1
-
-                # Write packed value
-                for j in range(min(32, bitmap.width - i)):
-                    bitmap[i + j, y] = (p >> (31 - j)) & 1
-        else:
-            for i in range(bitmap.width):
-                bitmap[i, y] = 65535 if data[i] else 0
-
-    # Fill initial rows
-    fill_row(source_bitmap, swap, rows[0], 0, mx)
-    fill_row(source_bitmap, swap, rows[1], 1, mx)
-    fill_row(source_bitmap, swap, rows[2], 2, mx)
-
-    err = 0
-
-    for y in range(height):
-        # Going left to right
+            row[i] = row[mx + width + i] = 0
+        if is_l8:
+            for x in range(width):
+                row[mx + x] = source_bitmap[x, y]
+            return
         for x in range(width):
-            pixel_in = rows[0][x] + err
-            pixel_out = pixel_in >= 128
-            out[x] = pixel_out
+            pixel = source_bitmap[x, y]
+            if swap_bytes:
+                pixel = ((pixel & 0xFF) << 8) | (pixel >> 8)
+            red = (pixel >> 8) & 0xF8
+            green = (pixel >> 3) & 0xFC
+            blue = (pixel << 3) & 0xF8
+            if swap_rb:
+                red, blue = blue, red
+            row[mx + x] = (red * 78 + green * 154 + blue * 29) // 256
 
-            err = pixel_in - (255 if pixel_out else 0)
+    for y, row in enumerate(rows):
+        fill_row(row, y)
 
-            # Distribute error to neighboring pixels
-            for i in range(count):
-                x1 = x + terms[i]["dx"]
-                dy = terms[i]["dy"]
+    # CircuitPython carries the horizontal error through each serpentine turn.
+    carry = 0
+    left_to_right = range(mx, mx + width)
+    right_to_left = range(mx + width - 1, mx - 1, -1)
+    for y in range(height):
+        direction = -1 if y % 2 else 1
+        columns = left_to_right if direction == 1 else right_to_left
+        for x in columns:
+            luminance = rows[0][x] + carry
+            lit = luminance >= 128
+            dest_bitmap[x - mx, y] = white if lit else 0
 
-                rows[dy][x1] = ((terms[i]["dl"] * err) // 256) + rows[dy][x1]
+            error = luminance - (255 if lit else 0)
+            # C integer division truncates toward zero, including negative errors.
+            sign = -1 if error < 0 else 1
+            magnitude = abs(error)
+            for dx, dy, weight in terms:
+                rows[dy][x + dx * direction] += sign * (magnitude * weight // 256)
+            carry = sign * (magnitude * dl // 256)
 
-            err = (err * dl) // 256
-
-        write_pixels(dest_bitmap, y, out)
-
-        # Cycle the rows
         rows[0], rows[1], rows[2] = rows[1], rows[2], rows[0]
-
-        y += 1
-        if y == height:
-            break
-
-        # Fill the next row for future processing
-        fill_row(source_bitmap, swap, rows[2], y + 2, mx)
-
-        # Going right to left
-        for x in range(width - 1, -1, -1):
-            pixel_in = rows[0][x] + err
-            pixel_out = pixel_in >= 128
-            out[x] = pixel_out
-
-            err = pixel_in - (255 if pixel_out else 0)
-
-            # Distribute error to neighboring pixels (in reverse direction)
-            for i in range(count):
-                x1 = x - terms[i]["dx"]
-                dy = terms[i]["dy"]
-
-                rows[dy][x1] = ((terms[i]["dl"] * err) // 256) + rows[dy][x1]
-
-            err = (err * dl) // 256
-
-        write_pixels(dest_bitmap, y, out)
-
-        # Cycle the rows again
-        rows[0], rows[1], rows[2] = rows[1], rows[2], rows[0]
-
-        # Fill the next row for future processing
-        fill_row(source_bitmap, swap, rows[2], y + 3, mx)
+        fill_row(rows[2], y + 3)
 
 
 def boundary_fill(
