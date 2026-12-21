@@ -161,11 +161,7 @@ class Bitmap:
         from ._lifecycle import _lock
 
         with _lock:
-            if self._data is not None:
-                self._data = None  # pylint: disable=attribute-defined-outside-init
-                # Redraw any TileGrid using this bitmap as transparent.
-                # pylint: disable-next=attribute-defined-outside-init
-                self._dirty_area = Area(0, 0, self._bmp_width, self._bmp_height)
+            self._data = None  # pylint: disable=attribute-defined-outside-init
 
     def __buffer__(self, flags: int, /) -> memoryview:
         """Export live pixels and padding with the CircuitPython element format."""
@@ -326,21 +322,18 @@ class Bitmap:
         area.canon()
         bitmap_area = Area(0, 0, self._bmp_width, self._bmp_height)
         with _dirty_lock:
-            # Use a single area snapshot: deinit() can replace it with a full
-            # redraw while a concurrent pixel write is finishing.
-            dirty = self._dirty_area
-            area.union(dirty, area)
-            area.compute_overlap(bitmap_area, dirty)
+            area.union(self._dirty_area, area)
+            area.compute_overlap(bitmap_area, self._dirty_area)
 
     def _finish_refresh(self):
-        if self._read_only and self._data is not None:
+        if self._read_only:
             return
         self._refresh_area.x1 = 0
         self._refresh_area.x2 = 0
         self._taken_in = -1
 
     def _get_refresh_areas(self, areas: list[Area]) -> None:
-        if self._read_only and self._data is not None:
+        if self._read_only:
             return
         # Take the dirty area for the refresh starting now, rather than clearing it in
         # _finish_refresh, so a write made while the refresh runs is left for the next

@@ -920,6 +920,7 @@ class TileGrid:
         if not isinstance(bitmap, (Bitmap, OnDiskBitmap)):
             raise ValueError("Unsupported Bitmap type")
         self._bitmap = bitmap
+        self._closed_bitmap = None
         bitmap_width = bitmap.width
         bitmap_height = bitmap.height
 
@@ -1106,9 +1107,10 @@ class TileGrid:
             return False
 
         bitmap = self._bitmap
+        in_memory = isinstance(bitmap, Bitmap)
         # A released backing can still be attached to the grid until the caller
         # detaches or replaces it. It no longer contributes pixels.
-        if isinstance(bitmap, Bitmap) and bitmap._data is None:
+        if in_memory and bitmap._data is None:
             return False
         if bitmap.width <= 0 or bitmap.height <= 0:
             return False
@@ -1329,6 +1331,10 @@ class TileGrid:
                         colorspace, input_pixel, output_pixel
                     )
 
+                # A custom shader can call deinit() on the rendering thread
+                # itself. Stop sampling the closed bitmap in this frame.
+                if in_memory and bitmap._data is None:
+                    return False
                 if not output_pixel.opaque:
                     full_coverage = False
                 else:
@@ -1513,8 +1519,15 @@ class TileGrid:
         """Take the bitmap and pixel shader changes for the refresh starting now."""
         # pylint: disable=protected-access
         bitmap_areas = []
-        if isinstance(self._bitmap, Bitmap):
-            self._bitmap._get_refresh_areas(bitmap_areas)
+        bitmap = self._bitmap
+        if isinstance(bitmap, Bitmap):
+            if bitmap._data is not None:
+                bitmap._get_refresh_areas(bitmap_areas)
+            elif self._closed_bitmap is not bitmap:
+                # Every grid must erase its full footprint, even when it
+                # repeats one tile or shares the bitmap with another display.
+                self._closed_bitmap = bitmap
+                self._full_change = True
         shader_dirty = (
             isinstance(self._pixel_shader, (Palette, ColorConverter))
             and self._pixel_shader._get_refresh()
@@ -1704,6 +1717,7 @@ class TileGrid:
 
         self._needs_refresh = True
         self._bitmap = new_bitmap
+        self._closed_bitmap = None
         self._full_change = True
 
     def _extract_and_check_index(self, index):

@@ -624,8 +624,8 @@ class MultiDisplayTests(_DisplayTestCase):
 
 
 class BitmapSourceTests(_DisplayTestCase):
-    def _show_tilegrid(self, width, bitmap, **kwargs):
-        backing = FakeFramebuffer(width=width)
+    def _show_tilegrid(self, display_width, bitmap, **kwargs):
+        backing = FakeFramebuffer(width=display_width)
         display = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)
         palette = self.displayio.Palette(2)
         palette[1] = 0xFFFFFF
@@ -675,6 +675,44 @@ class BitmapSourceTests(_DisplayTestCase):
         tilegrid.bitmap = replacement
         self.assertTrue(display.refresh())
         self.assertEqual(backing.buffer, b"\xff" * 64)
+
+    def test_closed_source_erases_grid(self):
+        bitmap = self.displayio.Bitmap(4, 2, 2)
+        bitmap.fill(1)
+        first, _, first_buffer = self._show_tilegrid(8, bitmap, width=2, height=2)
+        second, _, second_buffer = self._show_tilegrid(8, bitmap, width=2, height=2)
+        self.assertTrue(first.refresh())
+        self.assertTrue(second.refresh())
+        self.assertEqual(first_buffer.buffer, b"\xff" * 64)
+        self.assertEqual(second_buffer.buffer, b"\xff" * 64)
+
+        bitmap.deinit()
+        for display, backing in ((first, first_buffer), (second, second_buffer)):
+            self.assertTrue(display.refresh())
+            self.assertEqual(backing.buffer, bytes(64))
+            self.assertEqual(backing.swaps, 2)
+            self.assertTrue(display.refresh())
+            self.assertEqual(backing.swaps, 2)
+
+    def test_shader_can_close_bitmap(self):
+        bitmap = self.displayio.Bitmap(8, 4, 2)
+        bitmap.fill(1)
+        display, tilegrid, backing = self._show_tilegrid(8, bitmap)
+
+        # A subclass uses the pixel-by-pixel renderer rather than the table fast path.
+        # pylint: disable-next=too-few-public-methods
+        class ClosingPalette(self.displayio.Palette):
+            def _get_color(self, colorspace, input_pixel, output_pixel):
+                super()._get_color(colorspace, input_pixel, output_pixel)
+                bitmap.deinit()
+
+        palette = ClosingPalette(2)
+        palette[1] = 0xFFFFFF
+        tilegrid.pixel_shader = palette
+        self.assertTrue(display.refresh())
+        self.assertEqual(backing.buffer, bytes(64))
+        with self.assertRaises(ValueError):
+            _ = bitmap[0]
 
 
 class PrimaryDisplayTests(_DisplayTestCase):
