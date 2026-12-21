@@ -41,7 +41,7 @@ classifiers = [
 dynamic = ["dependencies"]
 
 [tool.setuptools]
-py-modules = ["fontio", "terminalio"]
+py-modules = ["fontio", "terminalio", "tilepalettemapper"]
 packages = ["displayio", "vectorio", "paralleldisplaybus", "i2cdisplaybus", "fourwire", "busdisplay", "epaperdisplay",
     "bitmaptools", "framebufferio", "linuxframebuffer"]
 
