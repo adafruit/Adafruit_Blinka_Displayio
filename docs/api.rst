@@ -47,6 +47,22 @@ Use a separate shape instance for each group, as in CircuitPython.
 For polygons, reassign ``points`` after editing the vertices so that the drawn
 area is updated too.
 
+Vector shape outlines and rounded corners
+-----------------------------------------
+
+``vectorio.Circle`` and ``vectorio.Rectangle`` accept ``outline_width`` and
+``outline_color_index``. Both properties can also be changed after creation.
+The outline is drawn inside the shape. A zero width or a color index of
+``None`` means the fill extends to the edge. Use ``None`` to disable an
+outline; CircuitPython's display backends handle transparent palette entries
+differently.
+
+``vectorio.Rectangle.radius`` sets the corner radius; zero keeps square
+corners. A rectangle's radius and outline width may each be at most half
+its shorter side, rounded down. A circle's outline width cannot exceed its
+radius. Decrease radius or outline width before resizing a shape below
+these limits.
+
 Primary display
 ---------------
 
