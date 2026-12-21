@@ -67,3 +67,14 @@ jobs:
         done;
         python -m build
         twine check dist/*
+
+  buffer-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: Set up Python with buffer hooks
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.12"
+    - name: Run hardware-free tests
+      run: python -B -S -m unittest discover -s tests

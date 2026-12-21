@@ -5,6 +5,7 @@
 """Exercise CircuitPython and legacy Blinka Bitmap and bitmaptools APIs."""
 
 import importlib
+import struct
 import sys
 import threading
 import unittest
@@ -19,10 +20,12 @@ class _BitmaptoolsTestCase(unittest.TestCase):
         typing_stub = ModuleType("circuitpython_typing")
         typing_stub.ReadableBuffer = bytes
         typing_stub.WriteableBuffer = bytearray
-        with (
-            patch.dict(sys.modules, {"circuitpython_typing": typing_stub}),
-            patch.object(threading.Thread, "start"),
-        ):
+        # The bitmap deinit path reads the display lifecycle lock lazily. Keep
+        # test-local modules available until all operations in the class finish.
+        modules = patch.dict(sys.modules, {"circuitpython_typing": typing_stub})
+        modules.start()
+        cls.addClassCleanup(modules.stop)
+        with patch.object(threading.Thread, "start"):
             cls.displayio = importlib.import_module("displayio")
             cls.bitmaptools = importlib.import_module("bitmaptools")
             cls.bitmap_module = importlib.import_module("displayio._bitmap")
@@ -52,6 +55,122 @@ class BitmapTests(_BitmaptoolsTestCase):
         with self.assertRaises(AttributeError):
             bitmap.bits_per_value = 16
         self.assertEqual(bitmap.bits_per_value, 8)
+
+    def test_bitmap_deinit(self):
+        bitmap = self.displayio.Bitmap(3, 2, 256)
+        bitmap[1, 1] = 42
+        self.assertIsNone(bitmap.deinit())
+        self.assertIsNone(bitmap.deinit())
+
+        for name in ("width", "height", "bits_per_value"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                getattr(bitmap, name)
+        with self.assertRaises(ValueError):
+            _ = bitmap[1, 1]
+        with self.assertRaises(ValueError):
+            bitmap[1, 1] = 20
+        with self.assertRaises(ValueError):
+            bitmap.fill(7)
+        with self.assertRaises(ValueError):
+            bitmap.dirty()
+
+
+@unittest.skipUnless(sys.version_info >= (3, 12), "requires Python buffer hooks")
+class BitmapBufferTests(_BitmaptoolsTestCase):
+    def test_packed_rows(self):
+        for depth, first, last in (
+            (1, b"\xc0", b"\xa0\0"),
+            (2, b"\xd0", b"\xc4\0"),
+            (4, b"\xf1", b"\xf0\x10"),
+        ):
+            with self.subTest(depth=depth):
+                split = 32 // depth
+                bitmap = self.displayio.Bitmap(split + 3, 2, 1 << depth)
+                bitmap[0, 0] = bitmap[split, 0] = (1 << depth) - 1
+                bitmap[1, 0] = bitmap[split + 2, 0] = 1
+                with memoryview(bitmap) as view:
+                    self.assertEqual(view.format, "B")
+                    self.assertEqual(
+                        view.tobytes(), first + b"\0" * 3 + last + b"\0" * 10
+                    )
+                    view[8] = 0x80
+                    self.assertEqual(bitmap[0, 1], 1 << (depth - 1))
+                    self.assertEqual(bitmap[1, 1], 0)
+                    self.assertEqual(bitmap[0, 0], (1 << depth) - 1)
+
+    def test_typed_rows(self):
+        for value_count, width, row_values, fmt in (
+            (256, 5, 8, "B"),
+            (65536, 3, 4, "H"),
+        ):
+            with self.subTest(fmt=fmt):
+                bitmap = self.displayio.Bitmap(width, 2, value_count)
+                bitmap[width - 1, 0] = value_count - 1
+                bitmap[0, 1] = value_count - 2
+                with memoryview(bitmap) as view:
+                    self.assertEqual(view.format, fmt)
+                    self.assertEqual(view.nbytes, 16)
+                    self.assertFalse(view.readonly)
+                    self.assertEqual(view[width - 1], value_count - 1)
+                    self.assertEqual(
+                        tuple(view[width:row_values]), (0,) * (row_values - width)
+                    )
+                    self.assertEqual(view[row_values], value_count - 2)
+                    view[row_values + width - 1] = 123
+                    self.assertEqual(bitmap[width - 1, 1], 123)
+                    struct.pack_into(fmt, bitmap, 0, 124)
+                    self.assertEqual(view[0], 124)
+
+    def test_deinit_with_exported_view(self):
+        bitmap = self.displayio.Bitmap(3, 2, 256)
+        bitmap[1, 0] = 42
+        with memoryview(bitmap) as view, view[1:] as child:
+            bitmap.deinit()
+            bitmap.deinit()
+            with self.assertRaises(ValueError):
+                memoryview(bitmap)
+            self.assertEqual(view[1], 42)
+            child[0] = 77
+            self.assertEqual(view[1], 77)
+
+    def test_read_only_backing(self):
+        # pylint: disable=protected-access
+        for backing, read_only in (
+            (bytearray(b"\x01\x02\x03\x04"), True),
+            (b"\x01\x02\x03\x04", False),
+        ):
+            with self.subTest(read_only=read_only):
+                bitmap = self.displayio.Bitmap(4, 1, 256)
+                bitmap._from_buffer(4, 1, 8, backing, read_only)
+                with memoryview(bitmap) as view:
+                    self.assertTrue(view.readonly)
+                    self.assertEqual(view.tobytes(), backing)
+                    with self.assertRaises(TypeError):
+                        view[0] = 12
+                    with self.assertRaises(TypeError):
+                        struct.pack_into("B", bitmap, 0, 12)
+
+    def test_buffer_writes_need_dirty(self):
+        # pylint: disable=protected-access
+        bitmap = self.displayio.Bitmap(3, 2, 256)
+        self.bitmap_module._start_collection()
+        bitmap._get_refresh_areas([])
+        bitmap._finish_refresh()
+
+        with memoryview(bitmap) as view:
+            view[5] = 42
+        self.assertEqual(bitmap[1, 1], 42)
+        areas = []
+        self.bitmap_module._start_collection()
+        bitmap._get_refresh_areas(areas)
+        self.assertEqual(areas, [])
+
+        bitmap.dirty(1, 1, 2, 2)
+        self.bitmap_module._start_collection()
+        bitmap._get_refresh_areas(areas)
+        self.assertEqual(
+            [(area.x1, area.y1, area.x2, area.y2) for area in areas], [(1, 1, 2, 2)]
+        )
 
 
 class BitmaptoolsDitherTests(_BitmaptoolsTestCase):
