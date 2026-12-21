@@ -42,6 +42,33 @@ _COVER_ASK_SHAPE = 2
 _COVER_SPANS = 3
 
 
+def _contains_coordinate(value) -> int:
+    # CircuitPython's mp_obj_get_int accepts custom __int__ methods, but
+    # does not implicitly truncate floats or fall back to __index__.
+    value_type = type(value)
+    if value_type is int or value_type is bool:
+        return int(value)
+    convert = None
+    for cls in value_type.__mro__:
+        if "__int__" in cls.__dict__:
+            convert = cls.__dict__["__int__"]
+            break
+    if convert is None or convert is float.__int__:
+        raise TypeError("contains() coordinates must be integers")
+    # Descriptor methods come from the type, not attributes of the instance.
+    bind = getattr(type(convert), "__get__", None)
+    if callable(bind):
+        # pylint: disable-next=not-callable
+        convert = bind(convert, value, value_type)
+    result = convert()
+    # Unlike CPython's int(), CircuitPython checks __int__'s return value
+    # without coercing bool or other int subclasses.
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(result) is not int:
+        raise TypeError("coordinate __int__ must return an integer")
+    return result
+
+
 def _shape_fast_path(colorspace: Colorspace, shape, pixel_shader):
     """(color, how to test coverage, the two numbers that test needs) for a stock
     shape, or None when the loop below does not apply: another display depth, a
@@ -353,6 +380,23 @@ class _VectorShape:
             #    )
 
         return out_shape_x, out_shape_y
+
+    def contains(self, x: int, y: int, /) -> bool:
+        """Return whether the shape covers the display pixel at ``(x, y)``.
+
+        Coordinates are integers from -32768 to 32767 and are relative to
+        the display, not the shape or its parent group. If the shape is not on
+        a display, only its own position applies. Hiding the shape or making
+        its color transparent does not affect this test.
+        """
+        x, y = _contains_coordinate(x), _contains_coordinate(y)
+        if not -32768 <= x <= 32767:
+            raise ValueError("x must be in the range -32768 to 32767")
+        if not -32768 <= y <= 32767:
+            raise ValueError("y must be in the range -32768 to 32767")
+        if not self._absolute_transform.display_active:
+            return self._get_pixel(x - self._x, y - self._y) != 0
+        return self._shape_contains(x, y)
 
     def _shape_contains(self, x: int, y: int) -> bool:
         shape_x, shape_y = self._screen_to_shape_coordinates(x, y)

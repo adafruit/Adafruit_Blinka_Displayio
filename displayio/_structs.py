@@ -37,6 +37,7 @@ class TransformStruct:
     mirror_x: bool = False
     mirror_y: bool = False
     transpose_xy: bool = False
+    display_active: bool = True
 
 
 @dataclass
