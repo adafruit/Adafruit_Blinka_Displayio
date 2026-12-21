@@ -105,7 +105,7 @@ class FramebufferDisplay:
     """Manage updating a display with framebuffer in RAM
 
     This initializes a display and connects it into CircuitPython. Unlike other objects
-    in CircuitPython, Display objects live until ``displayio.release_displays()`` is called.
+    in CircuitPython, Display objects are kept until explicitly released.
     """
 
     @synchronized
@@ -471,8 +471,11 @@ class FramebufferDisplay:
         """Release the display and free its resources"""
         with self._locked():
             self._auto_refresh = False
-            self._core.release_display_core()
-            self._release_bufinfo()
+            try:
+                self._core.release_display_core()
+                self._release_bufinfo()
+            finally:
+                self._framebuffer = None
 
     def _reset(self) -> None:
         """Reset the display"""

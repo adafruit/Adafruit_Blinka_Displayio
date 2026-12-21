@@ -53,7 +53,7 @@ __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
 class BusDisplay:
     # pylint: disable=too-many-instance-attributes, too-many-statements
     """This initializes a display and connects it into CircuitPython. Unlike other objects
-    in CircuitPython, Display objects live until ``displayio.release_displays()`` is called.
+    in CircuitPython, Display objects are kept until explicitly released.
     This is done so that CircuitPython can use the display itself.
 
     Most people should not use this class directly. Use a specific display driver instead
@@ -320,11 +320,14 @@ class BusDisplay:
         if not self._core.start_refresh():
             return False
 
-        areas_to_refresh = self._get_refresh_areas()
-        for area in areas_to_refresh:
-            self._refresh_area(area)
-
-        self._core.finish_refresh()
+        try:
+            if not all(self._refresh_area(area) for area in self._get_refresh_areas()):
+                return False
+            self._core.finish_refresh()
+        finally:
+            if self._core.refresh_in_progress:
+                self._core.full_refresh = True
+                self._core.refresh_in_progress = False
 
         return True
 
@@ -410,7 +413,8 @@ class BusDisplay:
             if remaining_rows < rows_per_buffer:
                 subrectangle.y2 = subrectangle.y1 + remaining_rows
             remaining_rows -= rows_per_buffer
-            self._core.set_region_to_update(subrectangle)
+            if not self._core.set_region_to_update(subrectangle):
+                return False
             if self._core.colorspace.depth >= 8:
                 subrectangle_size_bytes = subrectangle.size() * (
                     self._core.colorspace.depth // 8
@@ -424,13 +428,10 @@ class BusDisplay:
             mask = memoryview(bytearray([0] * (mask_length * 4))).cast("I")
             self._core.fill_area(subrectangle, mask, buffer)
 
-            # Can't acquire display bus; skip the rest of the data.
-            if not self._core.bus_free():
-                return False
-
-            self._core.begin_transaction()
-            self._send_pixels(buffer.tobytes()[:subrectangle_size_bytes])
-            self._core.end_transaction()
+            with self._core.transaction() as acquired:
+                if not acquired:
+                    return False
+                self._send_pixels(buffer.tobytes()[:subrectangle_size_bytes])
         return True
 
     @requires_active

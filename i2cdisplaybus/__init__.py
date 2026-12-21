@@ -29,6 +29,7 @@ from circuitpython_typing import ReadableBuffer
 from displayio._constants import CHIP_SELECT_UNTOUCHED, DISPLAY_COMMAND
 from displayio._lifecycle import (
     allocate_display_bus,
+    cleanup_all,
     deinit_display_bus,
     requires_active,
 )
@@ -90,9 +91,13 @@ class I2CDisplayBus:
         such as vertical scroll, set via ``send`` may or may not be reset once the code is
         done.
         """
-        self._begin_transaction()
-        self._send(DISPLAY_COMMAND, CHIP_SELECT_UNTOUCHED, data, command)
-        self._end_transaction()
+        if not self._begin_transaction():
+            raise RuntimeError("Could not acquire the display bus")
+
+        def send_command_and_data():
+            self._send(DISPLAY_COMMAND, CHIP_SELECT_UNTOUCHED, data, command)
+
+        cleanup_all((send_command_and_data, self._end_transaction))
 
     def _send(
         self,

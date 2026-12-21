@@ -115,7 +115,10 @@ def _detach_display(display):
     if not _unlink(displays, display):
         return
     display._deinited = True  # pylint: disable=protected-access
-    display._release()  # pylint: disable=protected-access
+    try:
+        display._release()  # pylint: disable=protected-access
+    finally:
+        display._display_resource = None  # pylint: disable=protected-access
 
 
 @synchronized
@@ -144,7 +147,7 @@ def deinit_display_bus(bus):
 
 
 @synchronized
-def release_displays():
+def release_displays() -> None:
     """Release all registered displays and display buses so their pins can be reused.
 
     Call this before initializing new displays if you need to release all existing ones.

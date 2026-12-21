@@ -55,9 +55,7 @@ class EPaperDisplay:
     """Manage updating an epaper display over a display bus
 
     This initializes an epaper display and connects it into CircuitPython. Unlike other
-    objects in CircuitPython, EPaperDisplay objects live until
-    displayio.release_displays() is called. This is done so that CircuitPython can use
-    the display itself.
+    objects in CircuitPython, EPaperDisplay objects are kept until explicitly released.
 
     Most people should not use this class directly. Use a specific display driver instead
     that will contain the startup and shutdown sequences at minimum.
@@ -173,6 +171,7 @@ class EPaperDisplay:
         self._deinited = False
         self._display_resource = display_bus
         self._refreshing = False
+        self._stop_sequence_offset = 0
         color_depth = 1
         core_grayscale = True
         # Disable while initializing
@@ -284,10 +283,8 @@ class EPaperDisplay:
 
     def _refresh(self) -> bool:
         if self._refreshing and self._busy is not None:
-            if self._busy.value != self._busy_state:
-                self._ticks_disabled = True
-                self._refreshing = False
-                self._send_command_sequence(False, self._stop_sequence)
+            if self._stop_sequence_offset or self._busy.value != self._busy_state:
+                self._complete_refresh()
             else:
                 return False
         if self._core.current_group is None:
@@ -303,33 +300,58 @@ class EPaperDisplay:
         areas_to_refresh = self._get_refresh_areas()
         if not areas_to_refresh:
             return True
+        return self._run_refresh(areas_to_refresh)
 
-        if self._acep:
+    def _run_refresh(self, areas_to_refresh: list[Area]) -> bool:
+        """Send a frame, leaving it dirty for retry if a write fails."""
+        try:
+            if self._acep:
+                self._start_refresh()
+                if not self._clean_area():
+                    return False
+                self._finish_refresh()
+                while self._refreshing:
+                    wait_for_background()
+                    check_active(self)
+
             self._start_refresh()
-            self._clean_area()
+            if not all(self._refresh_area(area) for area in areas_to_refresh):
+                return False
             self._finish_refresh()
-            while self._refreshing:
-                wait_for_background()
-                check_active(self)
-
-        self._start_refresh()
-        for area in areas_to_refresh:
-            self._refresh_area(area)
-        self._finish_refresh()
-
-        return True
+            return True
+        finally:
+            if self._core.refresh_in_progress:
+                self._core.full_refresh = True
+                self._core.refresh_in_progress = False
 
     def deinit(self) -> None:
-        """Finish an active refresh, then release the display and any unused display bus.
+        """Release this display and its display bus if no other display uses it.
+
+        If a busy pin is configured, wait for the panel to finish an active refresh
+        before sending its stop sequence.
 
         The SPI or I2C object passed to the display bus remains open.
         """
         deinit_display(self)
 
     def _stop_refresh_for_release(self) -> None:
-        self._wait_for_busy()
+        if not self._stop_sequence_offset:
+            self._wait_for_busy()
         # The stop sequence can assert busy again as the panel goes to sleep.
-        self._send_command_sequence(False, self._stop_sequence)
+        self._complete_refresh()
+
+    def _complete_refresh(self, *, wait_for_bus=True) -> None:
+        # A caller may be using the borrowed bus. Resume any partial stop sequence
+        # at the next command instead of starting it over or marking it complete.
+        self._stop_sequence_offset = self._send_command_sequence(
+            False,
+            self._stop_sequence,
+            start=self._stop_sequence_offset,
+            wait_for_bus=wait_for_bus,
+        )
+        if self._stop_sequence_offset >= len(self._stop_sequence):
+            self._ticks_disabled = True
+            self._refreshing = False
 
     def _release(self) -> None:
         """Release the display and free its resources"""
@@ -359,18 +381,15 @@ class EPaperDisplay:
             refresh_done = False
             if self._busy is not None:
                 busy = self._busy.value
-                refresh_done = busy == self._busy_state
+                refresh_done = busy != self._busy_state
             else:
                 refresh_done = (
                     time.monotonic() * 1000 - self._core.last_refresh
                     > self._refresh_time_ms
                 )
 
-            if refresh_done:
-                self._ticks_disabled = True
-                self._refreshing = False
-                # Run stop sequence but don't wait for busy because busy is set when sleeping
-                self._send_command_sequence(False, self._stop_sequence)
+            if refresh_done or self._stop_sequence_offset:
+                self._complete_refresh(wait_for_bus=False)
 
     def _get_refresh_areas(self) -> list[Area]:
         """Get a list of areas to be refreshed"""
@@ -427,16 +446,22 @@ class EPaperDisplay:
             passes = 2
         for pass_index in range(passes):
             remaining_rows = clipped.height()
-            if self._core.row_command != NO_COMMAND:
-                self._core.set_region_to_update(clipped)
+            if (
+                self._core.row_command != NO_COMMAND
+                and not self._core.set_region_to_update(clipped)
+            ):
+                return False
 
             write_command = self._write_black_ram_command
             if pass_index == 1:
                 write_command = self._write_color_ram_command
 
-            self._core.begin_transaction()
-            self._core.send(DISPLAY_COMMAND, self._chip_select, bytes([write_command]))
-            self._core.end_transaction()
+            with self._core.transaction() as acquired:
+                if not acquired:
+                    return False
+                self._core.send(
+                    DISPLAY_COMMAND, self._chip_select, bytes([write_command])
+                )
 
             for subrect_index in range(subrectangles):
                 subrectangle = Area(
@@ -478,21 +503,25 @@ class EPaperDisplay:
                     for i in range(buffer_size):
                         buffer[i] = ~buffer[i]
 
-                if not self._core.begin_transaction():
-                    # Can't acquire display bus; skip the rest of the data. Try next display.
-                    return False
-                self._core.send(
-                    DISPLAY_DATA,
-                    self._chip_select,
-                    buffer.tobytes()[:subrectangle_size_bytes],
-                )
-                self._core.end_transaction()
+                with self._core.transaction() as acquired:
+                    if not acquired:
+                        return False
+                    self._core.send(
+                        DISPLAY_DATA,
+                        self._chip_select,
+                        buffer.tobytes()[:subrectangle_size_bytes],
+                    )
         return True
 
     def _send_command_sequence(
-        self, should_wait_for_busy: bool, sequence: ReadableBuffer
-    ) -> None:
-        i = 0
+        self,
+        should_wait_for_busy: bool,
+        sequence: ReadableBuffer,
+        *,
+        start=0,
+        wait_for_bus=True,
+    ) -> int:
+        i = start
         while i < len(sequence):
             command = sequence[i]
             data_size = sequence[i + 1]
@@ -504,19 +533,25 @@ class EPaperDisplay:
                 data = sequence[i + 3 : i + 3 + data_size]
 
             deadline = time.monotonic() + 1.0
-            while not self._core.begin_transaction():
+            while True:
+                with self._core.transaction() as acquired:
+                    if acquired:
+                        self._core.send(
+                            DISPLAY_COMMAND,
+                            CHIP_SELECT_TOGGLE_EVERY_BYTE,
+                            bytes([command]),
+                        )
+                        if data_size > 0:
+                            self._core.send(
+                                DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data)
+                            )
+                        break
+                if not wait_for_bus:
+                    return i
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("Could not acquire the e-paper display bus")
                 time.sleep(min(0.01, remaining))
-            try:
-                self._core.send(
-                    DISPLAY_COMMAND, CHIP_SELECT_TOGGLE_EVERY_BYTE, bytes([command])
-                )
-                if data_size > 0:
-                    self._core.send(DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data))
-            finally:
-                self._core.end_transaction()
             delay_time_ms = 0
             if delay:
                 data_size += 1
@@ -529,6 +564,7 @@ class EPaperDisplay:
             i += 2 + data_size
             if self._two_byte_sequence_length:
                 i += 1
+        return i
 
     def _start_refresh(self) -> None:
         # Run start sequence
@@ -542,6 +578,7 @@ class EPaperDisplay:
         self._send_command_sequence(False, self._refresh_sequence)
         self._ticks_disabled = False
         self._refreshing = True
+        self._stop_sequence_offset = 0
         self._core.finish_refresh()
 
     def _wait_for_busy(self) -> None:
@@ -554,16 +591,19 @@ class EPaperDisplay:
         height = self._core.height
 
         buffer = bytearray([0x77] * (width // 2))
-        self._core.begin_transaction()
-        self._core.send(
-            DISPLAY_COMMAND, self._chip_select, bytes([self._write_black_ram_command])
-        )
-        self._core.end_transaction()
-        for _ in range(height):
-            if not self._core.begin_transaction():
+        with self._core.transaction() as acquired:
+            if not acquired:
                 return False
-            self._core.send(DISPLAY_DATA, self._chip_select, buffer)
-            self._core.end_transaction()
+            self._core.send(
+                DISPLAY_COMMAND,
+                self._chip_select,
+                bytes([self._write_black_ram_command]),
+            )
+        for _ in range(height):
+            with self._core.transaction() as acquired:
+                if not acquired:
+                    return False
+                self._core.send(DISPLAY_DATA, self._chip_select, buffer)
         return True
 
     @property

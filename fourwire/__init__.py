@@ -18,6 +18,7 @@ fourwire for Blinka
 """
 
 import time
+from contextlib import suppress
 from typing import Optional
 import digitalio
 import busio
@@ -124,10 +125,14 @@ class FourWire:
             if toggle_every_byte
             else CHIP_SELECT_UNTOUCHED
         )
-        self._begin_transaction()
-        self._send(DISPLAY_COMMAND, chip_select, bytes([command]))
-        self._send(DISPLAY_DATA, chip_select, data)
-        self._end_transaction()
+        if not self._begin_transaction():
+            raise RuntimeError("Could not acquire the display bus")
+
+        def send_command_and_data():
+            self._send(DISPLAY_COMMAND, chip_select, bytes([command]))
+            self._send(DISPLAY_DATA, chip_select, data)
+
+        cleanup_all((send_command_and_data, self._end_transaction))
 
     def _send(
         self,
@@ -161,18 +166,24 @@ class FourWire:
         """Begin the SPI transaction by locking, configuring, and setting Chip Select"""
         if not self._spi.try_lock():
             return False
-        self._spi.configure(
-            baudrate=self._frequency, polarity=self._polarity, phase=self._phase
-        )
-
-        if self._chip_select is not None:
-            self._chip_select.value = False
+        try:
+            self._spi.configure(
+                baudrate=self._frequency, polarity=self._polarity, phase=self._phase
+            )
+            if self._chip_select is not None:
+                self._chip_select.value = False
+        except BaseException:
+            with suppress(Exception):
+                self._spi.unlock()
+            raise
 
         return True
 
     def _end_transaction(self) -> None:
         """End the SPI transaction by unlocking and setting Chip Select"""
-        if self._chip_select is not None:
-            self._chip_select.value = True
-
-        self._spi.unlock()
+        if self._chip_select is None:
+            self._spi.unlock()
+        else:
+            cleanup_all(
+                (lambda: setattr(self._chip_select, "value", True), self._spi.unlock)
+            )
