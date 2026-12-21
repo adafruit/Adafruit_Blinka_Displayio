@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Exercise CircuitPython and legacy Blinka bitmaptools APIs."""
+"""Exercise CircuitPython and legacy Blinka Bitmap and bitmaptools APIs."""
 
 import importlib
 import sys
@@ -26,6 +26,32 @@ class _BitmaptoolsTestCase(unittest.TestCase):
             cls.displayio = importlib.import_module("displayio")
             cls.bitmaptools = importlib.import_module("bitmaptools")
             cls.bitmap_module = importlib.import_module("displayio._bitmap")
+
+
+class BitmapTests(_BitmaptoolsTestCase):
+    def test_bits_per_value_rounds_up(self):
+        for value_count, expected in (
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 4),
+            (16, 4),
+            (17, 8),
+            (256, 8),
+            (257, 16),
+            (65536, 16),
+        ):
+            with self.subTest(value_count=value_count):
+                depth = self.displayio.Bitmap(1, 1, value_count).bits_per_value
+                self.assertIs(type(depth), int)
+                self.assertEqual(depth, expected)
+
+    def test_bits_per_value_read_only(self):
+        bitmap = self.displayio.Bitmap(1, 1, 17)
+        with self.assertRaises(AttributeError):
+            bitmap.bits_per_value = 16
+        self.assertEqual(bitmap.bits_per_value, 8)
 
 
 class BitmaptoolsDitherTests(_BitmaptoolsTestCase):

@@ -300,3 +300,8 @@ class Bitmap:
     def height(self) -> int:
         """Height of the bitmap. (read only)"""
         return self._bmp_height
+
+    @property
+    def bits_per_value(self) -> int:
+        """Number of bits allocated for each pixel value. (read only)"""
+        return self._bits_per_value
