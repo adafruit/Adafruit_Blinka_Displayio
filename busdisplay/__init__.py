@@ -235,8 +235,6 @@ class BusDisplay:
                 self._backlight = digitalio.DigitalInOut(backlight_pin)
                 self._backlight.switch_to_output()
         self.brightness = brightness
-        if not circuitpython_splash._in_group:
-            self._set_root_group(circuitpython_splash)
         self.auto_refresh = auto_refresh
 
         allocate_display(self)

@@ -24,7 +24,7 @@ from digitalio import DigitalInOut
 from circuitpython_typing import ReadableBuffer
 from busdisplay._displaybus import _DisplayBus
 from displayio._displaycore import _DisplayCore
-from displayio._group import Group, circuitpython_splash
+from displayio._group import Group
 from displayio._lifecycle import (
     allocate_display,
     check_active,
@@ -249,9 +249,6 @@ class EPaperDisplay:
         # Clear the color memory if it isn't in use
         if highlight_color == 0x00 and write_color_ram_command != NO_COMMAND:
             """TODO: Clear"""
-
-        if not circuitpython_splash._in_group:  # pylint: disable=protected-access
-            self._set_root_group(circuitpython_splash)
 
         allocate_display(self)
 

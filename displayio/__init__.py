@@ -28,8 +28,10 @@ from ._lifecycle import (
     allocate_display_bus,
     display_buses,
     displays,
+    get_primary_display as _get_primary_display,
     refresh_displays as _refresh_displays,
     release_displays,
+    set_primary_display as _set_primary_display,
 )
 from ._ondiskbitmap import OnDiskBitmap
 from ._palette import Palette
