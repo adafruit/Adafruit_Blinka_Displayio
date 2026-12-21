@@ -44,6 +44,10 @@ dynamic = ["dependencies"]
 py-modules = ["fontio", "terminalio", "tilepalettemapper"]
 packages = ["displayio", "vectorio", "paralleldisplaybus", "i2cdisplaybus", "fourwire", "busdisplay", "epaperdisplay",
     "bitmaptools", "framebufferio", "linuxframebuffer"]
+license-files = ["LICENSE", "LICENSES/*.txt"]
+
+[tool.setuptools.package-data]
+displayio = ["resources/ter-u12n.bdf", "resources/ter-u12n.bdf.license"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

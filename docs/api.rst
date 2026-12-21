@@ -84,6 +84,38 @@ redirect the host console to the display or preserve it between processes.
 .. automodule:: terminalio
     :members:
 
+Displaying terminal text
+------------------------
+
+``terminalio.Terminal`` writes to a ``TileGrid``. It does not redirect Python's
+standard input or output or connect to the host console. Use the supplied font's
+bitmap and cell dimensions for the scroll area and optional status bar:
+
+.. code-block:: python
+
+    import displayio
+    from terminalio import FONT, Terminal
+
+    char_width, char_height = FONT.get_bounding_box()
+    palette = displayio.Palette(2)
+    palette[0] = 0x000000
+    palette[1] = 0xFFFFFF
+    grid = displayio.TileGrid(
+        FONT.bitmap, pixel_shader=palette, width=20, height=4,
+        tile_width=char_width, tile_height=char_height
+    )
+    terminal = Terminal(grid, FONT)
+    group = displayio.Group()
+    group.append(grid)  # Assign group to an existing display's root_group.
+    terminal.write("Hello, Blinka!\r\n")
+
+Text starts on the bottom visible row and scrolls upward. ``write()`` accepts
+text or UTF-8 bytes and returns the number of bytes consumed. The terminal
+supports carriage return, newline, backspace, four-space tabs, and
+CircuitPython's VT100 controls for positioning, erasing, scrolling, and
+palette colors. Color changes affect the whole scroll area's palette, not
+individual characters. An optional separate status bar displays OSC 0 titles.
+
 .. automodule:: paralleldisplaybus
     :members:
 
