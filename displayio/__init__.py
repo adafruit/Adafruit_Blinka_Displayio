@@ -18,12 +18,19 @@ displayio for Blinka
 """
 import threading
 import time
-from typing import Union
 
 from ._bitmap import Bitmap
 from ._colorspace import Colorspace
 from ._colorconverter import ColorConverter
 from ._group import Group
+from ._lifecycle import (
+    allocate_display,
+    allocate_display_bus,
+    display_buses,
+    displays,
+    refresh_displays as _refresh_displays,
+    release_displays,
+)
 from ._ondiskbitmap import OnDiskBitmap
 from ._palette import Palette
 from ._tilegrid import TileGrid
@@ -33,49 +40,13 @@ __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
 
 
-displays = []
-display_buses = []
-
-
 def _background(stop_event):
     """Main thread function to loop through all displays and update them"""
     while not stop_event.is_set():
-        for display in displays:
-            display._background()  # pylint: disable=protected-access
+        _refresh_displays()
 
         # Yield ~1 ms between checks, like CircuitPython's background tick
         time.sleep(0.001)
-
-
-def release_displays() -> None:
-    """Releases any actively used displays so their busses and pins can be used again.
-
-    Use this once in your code.py if you initialize a display. Place it right before the
-    initialization so the display is active as long as possible.
-    """
-    for display in displays:
-        display._release()  # pylint: disable=protected-access
-    displays.clear()
-
-    for display_bus in display_buses:
-        display_bus.deinit()
-    display_buses.clear()
-
-
-def allocate_display(
-    new_display: Union[
-        "busdisplay.BusDisplay",
-        "epaperdisplay.EPaperDisplay",
-        "framebufferio.FramebufferDisplay",
-    ]
-) -> None:
-    """Register a display for background refresh and release."""
-    displays.append(new_display)
-
-
-def allocate_display_bus(new_display_bus: "busdisplay._displaybus._DisplayBus") -> None:
-    """Register a display bus for release."""
-    display_buses.append(new_display_bus)
 
 
 background_thread_stop_event = threading.Event()

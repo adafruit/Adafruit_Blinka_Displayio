@@ -20,6 +20,11 @@ paralleldisplaybus for Blinka
 from typing import Optional
 import microcontroller
 from circuitpython_typing import ReadableBuffer
+from displayio._lifecycle import (
+    allocate_display_bus,
+    deinit_display_bus,
+    requires_active,
+)
 
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
@@ -42,7 +47,7 @@ class ParallelBus:
         reset: Optional[microcontroller.Pin] = None,
         frequency: int = 30000000,
     ):
-        # pylint: disable=unnecessary-pass
+        # pylint: disable=unused-argument
         """Create a ParallelBus object associated with the given pins. The
         bus is inferred from data0 by implying the next 7 additional pins on a given GPIO
         port.
@@ -54,14 +59,24 @@ class ParallelBus:
         :py:func`displayio.release_displays` first, otherwise it will error after the first
         code.py run.
         """
-        pass
+        self._deinited = False
+        allocate_display_bus(self)
 
+    def deinit(self) -> None:
+        """Release any attached displays."""
+        deinit_display_bus(self)
+
+    def _release(self) -> None:
+        """No parallel hardware resources are allocated by this backend."""
+
+    @requires_active
     def reset(self) -> None:
         """Performs a hardware reset via the reset pin. Raises an exception if called when
         no reset pin is available.
         """
         raise NotImplementedError("ParallelBus reset has not been implemented yet")
 
+    @requires_active
     def send(self, command: int, data: ReadableBuffer) -> None:
         """Sends the given command value followed by the full set of data. Display state,
         such as vertical scroll, set via ``send`` may or may not be reset once the code is
@@ -80,6 +95,7 @@ class ParallelBus:
     def _free(self) -> bool:
         """Attempt to free the bus and return False if busy"""
 
+    @requires_active
     def _begin_transaction(self) -> bool:
         pass
 

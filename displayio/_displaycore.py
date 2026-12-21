@@ -24,6 +24,7 @@ __repo__ = "https://github.com/adafruit/Adafruit_Blinka_Displayio.git"
 
 import time
 import struct
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 from circuitpython_typing import WriteableBuffer, ReadableBuffer
 from paralleldisplaybus import ParallelBus
@@ -233,6 +234,7 @@ class _DisplayCore:
 
         if self.current_group is not None:
             self.current_group._in_group = False
+            self.current_group = None
 
     def fill_area(
         self,
@@ -273,8 +275,8 @@ class _DisplayCore:
 
         return True
 
-    def set_region_to_update(self, area: Area) -> None:
-        """Set the region to update"""
+    def set_region_to_update(self, area: Area) -> bool:
+        """Set the region to update, returning False if the bus is busy."""
         region_x1 = area.x1 + self.colstart
         region_x2 = area.x2 + self.colstart
         region_y1 = area.y1 + self.rowstart
@@ -296,75 +298,83 @@ class _DisplayCore:
             chip_select = CHIP_SELECT_TOGGLE_EVERY_BYTE
 
         # Set column
-        self.begin_transaction()
-        data = bytearray([self.column_command])
-        data_type = DISPLAY_DATA
-        if not self.data_as_commands:
-            self.send(DISPLAY_COMMAND, CHIP_SELECT_UNTOUCHED, data)
-            data = bytearray(0)
-        else:
-            data_type = DISPLAY_COMMAND
+        with self.transaction() as acquired:
+            if not acquired:
+                return False
+            data = bytearray([self.column_command])
+            data_type = DISPLAY_DATA
+            if not self.data_as_commands:
+                self.send(DISPLAY_COMMAND, CHIP_SELECT_UNTOUCHED, data)
+                data = bytearray(0)
+            else:
+                data_type = DISPLAY_COMMAND
 
-        if self.ram_width < 0x100:  # Single Byte Bounds
-            data += struct.pack(">BB", region_x1, region_x2)
-        else:
-            if self.address_little_endian:
-                region_x1 = bswap16(region_x1)
-                region_x2 = bswap16(region_x2)
-            data += struct.pack(">HH", region_x1, region_x2)
+            if self.ram_width < 0x100:  # Single Byte Bounds
+                data += struct.pack(">BB", region_x1, region_x2)
+            else:
+                if self.address_little_endian:
+                    region_x1 = bswap16(region_x1)
+                    region_x2 = bswap16(region_x2)
+                data += struct.pack(">HH", region_x1, region_x2)
 
-        # Quirk for SH1107 "SH1107_addressing"
-        #     Column lower command = 0x00, Column upper command = 0x10
-        if self.sh1107_addressing:
-            data = struct.pack(
-                ">BB",
-                ((region_x1 >> 4) & 0xF0) | 0x10,  # 0x10 to 0x17
-                region_x1 & 0x0F,  # 0x00 to 0x0F
-            )
+            # Quirk for SH1107 "SH1107_addressing"
+            #     Column lower command = 0x00, Column upper command = 0x10
+            if self.sh1107_addressing:
+                data = struct.pack(
+                    ">BB",
+                    ((region_x1 >> 4) & 0xF0) | 0x10,  # 0x10 to 0x17
+                    region_x1 & 0x0F,  # 0x00 to 0x0F
+                )
 
-        self.send(data_type, chip_select, data)
-        self.end_transaction()
+            self.send(data_type, chip_select, data)
 
         if self.set_current_column_command != NO_COMMAND:
-            self.begin_transaction()
-            self.send(
-                DISPLAY_COMMAND, chip_select, bytes([self.set_current_column_command])
-            )
-            # Only send the first half of data because it is the first coordinate.
-            self.send(DISPLAY_DATA, chip_select, data[: len(data) // 2])
-            self.end_transaction()
+            with self.transaction() as acquired:
+                if not acquired:
+                    return False
+                self.send(
+                    DISPLAY_COMMAND,
+                    chip_select,
+                    bytes([self.set_current_column_command]),
+                )
+                # Only send the first half of data because it is the first coordinate.
+                self.send(DISPLAY_DATA, chip_select, data[: len(data) // 2])
 
         # Set row
-        self.begin_transaction()
-        data = bytearray([self.row_command])
+        with self.transaction() as acquired:
+            if not acquired:
+                return False
+            data = bytearray([self.row_command])
 
-        if not self.data_as_commands:
-            self.send(DISPLAY_COMMAND, CHIP_SELECT_UNTOUCHED, data)
-            data = bytearray(0)
-        if self.ram_height < 0x100:  # Single Byte Bounds
-            data += struct.pack(">BB", region_y1, region_y2)
-        else:
-            if self.address_little_endian:
-                region_y1 = bswap16(region_y1)
-                region_y2 = bswap16(region_y2)
-            data += struct.pack(">HH", region_y1, region_y2)
+            if not self.data_as_commands:
+                self.send(DISPLAY_COMMAND, CHIP_SELECT_UNTOUCHED, data)
+                data = bytearray(0)
+            if self.ram_height < 0x100:  # Single Byte Bounds
+                data += struct.pack(">BB", region_y1, region_y2)
+            else:
+                if self.address_little_endian:
+                    region_y1 = bswap16(region_y1)
+                    region_y2 = bswap16(region_y2)
+                data += struct.pack(">HH", region_y1, region_y2)
 
-        # Quirk for SH1107 "SH1107_addressing"
-        #     Page address command = 0xB0
-        if self.sh1107_addressing:
-            data = struct.pack(">B", 0xB0 | region_y1)
+            # Quirk for SH1107 "SH1107_addressing"
+            #     Page address command = 0xB0
+            if self.sh1107_addressing:
+                data = struct.pack(">B", 0xB0 | region_y1)
 
-        self.send(data_type, chip_select, data)
-        self.end_transaction()
+            self.send(data_type, chip_select, data)
 
         if self.set_current_row_command != NO_COMMAND:
-            self.begin_transaction()
-            self.send(
-                DISPLAY_COMMAND, chip_select, bytes([self.set_current_row_command])
-            )
-            # Only send the first half of data because it is the first coordinate.
-            self.send(DISPLAY_DATA, chip_select, data[: len(data) // 2])
-            self.end_transaction()
+            with self.transaction() as acquired:
+                if not acquired:
+                    return False
+                self.send(
+                    DISPLAY_COMMAND, chip_select, bytes([self.set_current_row_command])
+                )
+                # Only send the first half of data because it is the first coordinate.
+                self.send(DISPLAY_DATA, chip_select, data[: len(data) // 2])
+
+        return True
 
     def send(
         self,
@@ -394,6 +404,28 @@ class _DisplayCore:
         End Bus Transaction
         """
         self._end_transaction()
+
+    @contextmanager
+    def transaction(self, *, timeout=0):
+        """Yield whether the bus was acquired; release it even if a write fails."""
+        deadline = time.monotonic() + timeout if timeout else None
+        acquired = self.begin_transaction()
+        while not acquired and deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.01, remaining))
+            acquired = self.begin_transaction()
+        try:
+            yield acquired
+        except BaseException:
+            if acquired:
+                # Do not mask the original I/O error if cleanup also fails.
+                with suppress(BaseException):
+                    self.end_transaction()
+            raise
+        if acquired:
+            self.end_transaction()
 
     def get_width(self) -> int:
         """

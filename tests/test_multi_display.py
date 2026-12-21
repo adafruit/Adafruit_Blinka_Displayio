@@ -8,8 +8,10 @@ import importlib
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
 from unittest.mock import patch
+from weakref import ref
 
 
 def stub_module(name, **members):
@@ -42,6 +44,60 @@ class FakeI2C:
         self.deinitialized = True
 
 
+class FakeSPI(FakeI2C):
+    def configure(self, **_settings):
+        assert self.locked and not self.deinitialized
+
+    def write(self, buffer):
+        assert self.locked and not self.deinitialized
+        self.writes.append(bytes(buffer))
+
+
+class FakePin:
+    def __init__(self):
+        self.value = False
+        self.releases = 0
+
+    def switch_to_output(self, value=False):
+        self.value = value
+
+    def switch_to_input(self):
+        self.value = False
+
+    def deinit(self):
+        self.releases += 1
+
+
+class FakeFramebuffer:
+    # Shared protocol methods intentionally use the spelling expected by the display.
+    # pylint: disable=too-few-public-methods
+
+    def __init__(self):
+        self.buffer = bytearray(8 * 4 * 2)
+        self.releases = 0
+        self.swaps = 0
+
+    @staticmethod
+    def _get_width():
+        return 8
+
+    @staticmethod
+    def _get_height():
+        return 4
+
+    def _get_bufinfo(self):
+        return self.buffer
+
+    def _swapbuffers(self, dirty_rows):
+        assert any(dirty_rows)
+        self.swaps += 1
+
+    def _deinit(self):
+        # Raises BufferError if the display still exports a view.
+        self.buffer.clear()
+        self.releases += 1
+
+
 class MultiDisplayTests(unittest.TestCase):
     def setUp(self):
         # Blinka's hardware modules select a platform at import time. Use the
@@ -49,7 +105,7 @@ class MultiDisplayTests(unittest.TestCase):
         hardware = patch.dict(
             sys.modules,
             {
-                "busio": stub_module("busio", I2C=FakeI2C, SPI=object),
+                "busio": stub_module("busio", I2C=FakeI2C, SPI=FakeSPI),
                 "digitalio": stub_module("digitalio", DigitalInOut=object),
                 "microcontroller": stub_module("microcontroller", Pin=object),
                 "circuitpython_typing": stub_module(
@@ -65,12 +121,34 @@ class MultiDisplayTests(unittest.TestCase):
             self.displayio = importlib.import_module("displayio")
         self.busdisplay = importlib.import_module("busdisplay")
         self.epaperdisplay = importlib.import_module("epaperdisplay")
+        self.fourwire = importlib.import_module("fourwire")
+        self.framebufferio = importlib.import_module("framebufferio")
         self.i2cdisplaybus = importlib.import_module("i2cdisplaybus")
+        self.paralleldisplaybus = importlib.import_module("paralleldisplaybus")
         self.addCleanup(self.displayio.release_displays)
 
     def make_lcd(self, bus, init_sequence=b"", **kwargs):
         return self.busdisplay.BusDisplay(
             bus, init_sequence, width=8, height=4, auto_refresh=False, **kwargs
+        )
+
+    def _make_epaper(self, bus, *, stop_sequence=b"\x10\x00", **kwargs):
+        return self.epaperdisplay.EPaperDisplay(
+            bus,
+            b"",
+            stop_sequence,
+            width=8,
+            height=4,
+            ram_width=8,
+            ram_height=4,
+            set_column_window_command=0x44,
+            set_row_window_command=0x45,
+            set_current_column_command=0x4E,
+            set_current_row_command=0x4F,
+            write_black_ram_command=0x24,
+            refresh_display_command=0x12,
+            refresh_time=1,
+            **kwargs,
         )
 
     def test_group_sort_defaults(self):
@@ -98,9 +176,284 @@ class MultiDisplayTests(unittest.TestCase):
         frames = [address for address, data in i2c.writes if len(data) == 65]
         self.assertEqual(frames, [0x3C, 0x3D])
         self.displayio.release_displays()
-        self.assertTrue(i2c.deinitialized)
+        self.assertFalse(i2c.deinitialized)
         self.assertEqual(self.displayio.displays, [])
         self.assertEqual(self.displayio.display_buses, [])
+
+    def test_deinit_last_display(self):
+        i2c = FakeI2C()
+        reset = FakePin()
+        with patch.object(
+            self.i2cdisplaybus.digitalio, "DigitalInOut", return_value=reset
+        ):
+            bus = self.i2cdisplaybus.I2CDisplayBus(
+                i2c, device_address=0x3C, reset=object()
+            )
+        backlight = FakePin()
+        with (
+            patch.dict(sys.modules, {"pwmio": stub_module("pwmio")}),
+            patch.object(
+                self.busdisplay.digitalio, "DigitalInOut", return_value=backlight
+            ),
+        ):
+            lcd = self.make_lcd(bus, backlight_pin=object())
+        other = self.make_lcd(bus)
+        group = self.displayio.Group()
+        lcd.root_group = group
+
+        lcd.deinit()
+        lcd.deinit()
+        self.assertEqual(backlight.releases, 1)
+        self.assertEqual(self.displayio.displays, [other])
+        self.assertEqual(self.displayio.display_buses, [bus])
+        self.assertEqual(reset.releases, 0)
+        with self.assertRaisesRegex(ValueError, "deinitialized"):
+            lcd.refresh()
+        other.root_group = group
+        self.assertTrue(other.refresh())
+
+        other.deinit()
+        bus.deinit()
+        self.assertEqual(reset.releases, 1)
+        self.assertEqual(self.displayio.displays, [])
+        self.assertEqual(self.displayio.display_buses, [])
+        with self.assertRaisesRegex(ValueError, "deinitialized"):
+            self.make_lcd(bus)
+        self.assertFalse(i2c.deinitialized)
+
+    def test_deinit_bus_cascades(self):
+        i2c = FakeI2C()
+        bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
+        attached = [self.make_lcd(bus), self.make_lcd(bus)]
+        other_bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
+        other = self.make_lcd(other_bus)
+
+        bus.deinit()
+        bus.deinit()
+        self.assertEqual(self.displayio.display_buses, [other_bus])
+        self.assertEqual(self.displayio.displays, [other])
+        with self.assertRaisesRegex(ValueError, "deinitialized"):
+            bus.send(0x21, b"")
+        for display in attached:
+            with self.assertRaisesRegex(ValueError, "deinitialized"):
+                display.refresh()
+            display.deinit()
+        other.root_group = self.displayio.Group()
+        self.assertTrue(other.refresh())
+        self.assertTrue(i2c.writes)
+        self.assertTrue(all(address == 0x3D for address, _ in i2c.writes))
+
+    def test_deinit_fourwire(self):
+        spi = FakeSPI()
+        pins = [FakePin(), FakePin(), FakePin()]
+        with patch.object(self.fourwire.digitalio, "DigitalInOut", side_effect=pins):
+            bus = self.fourwire.FourWire(
+                spi, command=object(), chip_select=object(), reset=object()
+            )
+        self.assertIn(bus, self.displayio.display_buses)
+        bus.deinit()
+        bus.deinit()
+        self.assertNotIn(bus, self.displayio.display_buses)
+        self.assertEqual([pin.releases for pin in pins], [1, 1, 1])
+        with self.assertRaisesRegex(ValueError, "deinitialized"):
+            bus.reset()
+        self.assertTrue(spi.try_lock())
+        spi.write(b"reused")
+        spi.unlock()
+        self.assertEqual(spi.writes, [b"reused"])
+
+    def test_deinit_parallel_stub(self):
+        bus = self.paralleldisplaybus.ParallelBus(
+            data0=object(),
+            command=object(),
+            chip_select=object(),
+            write=object(),
+            read=None,
+        )
+        bus.deinit()
+        bus.deinit()
+        self.assertNotIn(bus, self.displayio.display_buses)
+        with self.assertRaisesRegex(ValueError, "deinitialized"):
+            bus.reset()
+
+    def test_deinit_shared_framebuffer(self):
+        backing = FakeFramebuffer()
+        first = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)
+        second = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)
+        first.deinit()
+        self.assertEqual(backing.releases, 0)
+        with self.assertRaisesRegex(ValueError, "deinitialized"):
+            first.refresh()
+        self.assertEqual(self.displayio.displays, [second])
+        second.root_group = self.displayio.Group()
+        self.assertTrue(second.refresh())
+        self.assertEqual(backing.swaps, 1)
+        second.deinit()
+        second.deinit()
+        self.assertEqual(backing.releases, 1)
+        self.assertEqual(self.displayio.displays, [])
+        backing_ref = ref(backing)
+        del backing
+        self.assertIsNone(backing_ref())
+
+    def test_deinit_epaper_busy(self):
+        i2c = FakeI2C()
+        busy = FakePin()
+        bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
+        with patch.object(self.epaperdisplay, "DigitalInOut", return_value=busy):
+            epaper = self._make_epaper(bus, busy_pin=object())
+        epaper.root_group = self.displayio.Group()
+        epaper.refresh()
+        busy.value = True
+        stop_command = (0x3D, b"\x80\x10")
+        waits = []
+
+        def complete_refresh(delay):
+            if delay:
+                waits.append(delay)
+                self.assertNotIn(stop_command, i2c.writes)
+                self.assertEqual(busy.releases, 0)
+                busy.value = False
+
+        try:
+            epaper._background()  # pylint: disable=protected-access
+            self.assertTrue(epaper.busy)
+            self.assertNotIn(stop_command, i2c.writes)
+            with patch.object(
+                self.epaperdisplay.time, "sleep", side_effect=complete_refresh
+            ):
+                epaper.deinit()
+        finally:
+            # Leave tearDown able to complete even if deinit regresses.
+            busy.value = False
+        epaper.deinit()
+        self.assertTrue(waits)
+        self.assertEqual(i2c.writes.count(stop_command), 1)
+        self.assertEqual(busy.releases, 1)
+        self.assertEqual(self.displayio.displays, [])
+        self.assertEqual(self.displayio.display_buses, [])
+        self.assertFalse(i2c.deinitialized)
+
+    def test_deinit_waits_for_refresh(self):
+        i2c = FakeI2C()
+        bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
+        lcd = self.make_lcd(bus)
+        lcd.root_group = self.displayio.Group()
+        started_write = threading.Event()
+        allow_write = threading.Event()
+        started_deinit = threading.Event()
+        write = i2c.writeto
+
+        def blocked_write(address, buffer):
+            started_write.set()
+            if not allow_write.wait(2):
+                raise TimeoutError("test did not release the simulated write")
+            write(address, buffer)
+
+        def close_display():
+            started_deinit.set()
+            lcd.deinit()
+
+        with (
+            patch.object(i2c, "writeto", side_effect=blocked_write),
+            ThreadPoolExecutor(max_workers=2) as threads,
+        ):
+            refreshing = threads.submit(lcd.refresh)
+            try:
+                self.assertTrue(started_write.wait(2))
+                closing = threads.submit(close_display)
+                self.assertTrue(started_deinit.wait(2))
+                with self.assertRaises(TimeoutError):
+                    closing.result(timeout=0.05)
+            finally:
+                allow_write.set()
+            self.assertTrue(refreshing.result(timeout=2))
+            closing.result(timeout=2)
+
+        self.assertFalse(i2c.locked)
+        self.assertEqual(self.displayio.displays, [])
+        self.assertEqual(self.displayio.display_buses, [])
+
+    def test_failed_refresh_unlocks(self):
+        for factory, command in ((self.make_lcd, 0x2C), (self._make_epaper, 0x24)):
+            with self.subTest(display=factory.__name__):
+                i2c = FakeI2C()
+                bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
+                display = factory(bus)
+                display.root_group = self.displayio.Group()
+                write = i2c.writeto
+                error = OSError("write RAM failed")
+
+                def fail_ram_write(
+                    address, buffer, ram_command=command, original=write, fault=error
+                ):
+                    if buffer == bytes((0x80, ram_command)):
+                        raise fault
+                    original(address, buffer)
+
+                with (
+                    patch.object(i2c, "writeto", side_effect=fail_ram_write),
+                    self.assertRaises(OSError) as failure,
+                ):
+                    display.refresh()
+                self.assertIs(failure.exception, error)
+                self.assertFalse(i2c.locked)
+                display.deinit()
+                self.assertTrue(i2c.try_lock())
+                try:
+                    i2c.writeto(0x51, b"caller can still use the bus")
+                finally:
+                    i2c.unlock()
+
+    def test_display_bus_send_unlocks(self):
+        i2c, spi = FakeI2C(), FakeSPI()
+        i2c_bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
+        with patch.object(
+            self.fourwire.digitalio, "DigitalInOut", return_value=FakePin()
+        ):
+            spi_bus = self.fourwire.FourWire(spi, command=object())
+        for controller, bus, write in (
+            (i2c, i2c_bus, "writeto"),
+            (spi, spi_bus, "write"),
+        ):
+            with self.subTest(bus=type(bus).__name__):
+                error = OSError("send failed")
+                with (
+                    patch.object(controller, write, side_effect=error),
+                    self.assertRaises(OSError) as failure,
+                ):
+                    bus.send(0x21, b"")
+                self.assertIs(failure.exception, error)
+                self.assertFalse(controller.locked)
+
+                self.assertTrue(controller.try_lock())
+                try:
+                    with self.assertRaises(RuntimeError):
+                        bus.send(0x21, b"")
+                    self.assertTrue(controller.locked)
+                    self.assertEqual(controller.writes, [])
+                    bus.deinit()
+                    self.assertTrue(controller.locked)
+                    self.assertFalse(controller.deinitialized)
+                finally:
+                    if controller.locked:
+                        controller.unlock()
+
+    def test_fourwire_setup_unlocks(self):
+        spi = FakeSPI()
+        with patch.object(
+            self.fourwire.digitalio, "DigitalInOut", return_value=FakePin()
+        ):
+            bus = self.fourwire.FourWire(spi, command=object())
+        error = OSError("configure failed")
+        with (
+            patch.object(spi, "configure", side_effect=error),
+            self.assertRaises(OSError) as failure,
+        ):
+            bus.send(0x21, b"")
+        self.assertIs(failure.exception, error)
+        self.assertTrue(spi.try_lock())
+        spi.unlock()
 
     def test_lcd_init_retries_busy_bus(self):
         i2c = FakeI2C()
@@ -166,16 +519,27 @@ class MultiDisplayTests(unittest.TestCase):
         i2c = FakeI2C()
         bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3C)
         existing = self.make_lcd(bus)
+        unlock = i2c.unlock
+        io_error = OSError("write failed")
+
+        def unlock_then_fail():
+            unlock()
+            raise RuntimeError("cleanup failed after unlock")
+
         for init_sequence, brightness_command in ((b"\x21\x00", None), (b"", 0x51)):
             with self.subTest(init_sequence=init_sequence):
-                with patch.object(i2c, "writeto", side_effect=OSError("write failed")):
-                    with self.assertRaisesRegex(OSError, "write failed"):
-                        self.make_lcd(
-                            bus,
-                            init_sequence,
-                            brightness_command=brightness_command,
-                            data_as_commands=True,
-                        )
+                with (
+                    patch.object(i2c, "writeto", side_effect=io_error),
+                    patch.object(i2c, "unlock", side_effect=unlock_then_fail),
+                    self.assertRaises(OSError) as raised,
+                ):
+                    self.make_lcd(
+                        bus,
+                        init_sequence,
+                        brightness_command=brightness_command,
+                        data_as_commands=True,
+                    )
+                self.assertIs(raised.exception, io_error)
                 self.assertFalse(i2c.locked)
                 self.assertEqual(self.displayio.displays, [existing])
         self.assertTrue(existing.refresh())
@@ -186,22 +550,7 @@ class MultiDisplayTests(unittest.TestCase):
         lcd = self.make_lcd(lcd_bus)
         i2c = FakeI2C()
         epaper_bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
-        epaper = self.epaperdisplay.EPaperDisplay(
-            epaper_bus,
-            b"",
-            b"\x10\x00",
-            width=8,
-            height=4,
-            ram_width=8,
-            ram_height=4,
-            set_column_window_command=0x44,
-            set_row_window_command=0x45,
-            set_current_column_command=0x4E,
-            set_current_row_command=0x4F,
-            write_black_ram_command=0x24,
-            refresh_display_command=0x12,
-            refresh_time=1,
-        )
+        epaper = self._make_epaper(epaper_bus)
         self.assertIsNotNone(lcd.root_group)
         self.assertIsNone(epaper.root_group)
         epaper.root_group = self.displayio.Group()
@@ -216,3 +565,54 @@ class MultiDisplayTests(unittest.TestCase):
             clock.return_value = 2.1
             epaper._background()  # pylint: disable=protected-access
             self.assertIn(stop_command, i2c.writes)
+
+    def test_epaper_stop_retries_busy(self):
+        i2c = FakeI2C()
+        bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
+        epaper = self._make_epaper(
+            bus, stop_sequence=b"\x10\x00\x11\x00", seconds_per_frame=0
+        )
+        epaper.root_group = self.displayio.Group()
+        lcd_i2c = FakeI2C()
+        lcd_bus = self.i2cdisplaybus.I2CDisplayBus(lcd_i2c, device_address=0x3C)
+        lcd = self.make_lcd(lcd_bus)
+        lcd.root_group = self.displayio.Group()
+        lcd.auto_refresh = True
+        refresh_displays = importlib.import_module(
+            "displayio._lifecycle"
+        ).refresh_displays
+        stop1, stop2 = (0x3D, b"\x80\x10"), (0x3D, b"\x80\x11")
+
+        with patch.object(
+            self.epaperdisplay.time, "monotonic", return_value=1
+        ) as clock:
+            epaper.refresh()
+            clock.return_value = 2.1
+            self.assertTrue(i2c.try_lock())
+            try:
+                refresh_displays()
+                self.assertTrue(i2c.locked)
+                self.assertTrue(epaper.busy)
+                self.assertNotIn(stop1, i2c.writes)
+                self.assertTrue(lcd_i2c.writes)
+            finally:
+                i2c.unlock()
+
+            try_lock = i2c.try_lock
+            available = iter((True, False))
+            with patch.object(
+                i2c, "try_lock", side_effect=lambda: next(available) and try_lock()
+            ):
+                refresh_displays()
+            self.assertEqual(i2c.writes.count(stop1), 1)
+            self.assertNotIn(stop2, i2c.writes)
+            self.assertTrue(epaper.busy)
+            # A manual refresh may follow a partial background stop even without
+            # a busy pin. It must finish that stop before starting a new frame.
+            epaper.root_group = self.displayio.Group()
+            epaper.refresh()
+            refresh = (0x3D, b"\x80\x12")
+            commands = [
+                report for report in i2c.writes if report in (refresh, stop1, stop2)
+            ]
+            self.assertEqual(commands, [refresh, stop1, stop2, refresh])

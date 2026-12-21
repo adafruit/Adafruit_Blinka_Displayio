@@ -25,6 +25,15 @@ from circuitpython_typing import ReadableBuffer
 from busdisplay._displaybus import _DisplayBus
 from displayio._displaycore import _DisplayCore
 from displayio._group import Group, circuitpython_splash
+from displayio._lifecycle import (
+    allocate_display,
+    check_active,
+    cleanup_all,
+    deinit_display,
+    requires_active,
+    synchronized,
+    wait_for_background,
+)
 from displayio._colorconverter import ColorConverter
 from displayio._area import Area
 from displayio._bitmap import _start_collection
@@ -46,14 +55,13 @@ class EPaperDisplay:
     """Manage updating an epaper display over a display bus
 
     This initializes an epaper display and connects it into CircuitPython. Unlike other
-    objects in CircuitPython, EPaperDisplay objects live until
-    displayio.release_displays() is called. This is done so that CircuitPython can use
-    the display itself.
+    objects in CircuitPython, EPaperDisplay objects are kept until explicitly released.
 
     Most people should not use this class directly. Use a specific display driver instead
     that will contain the startup and shutdown sequences at minimum.
     """
 
+    @synchronized
     def __init__(
         self,
         display_bus: _DisplayBus,
@@ -159,7 +167,11 @@ class EPaperDisplay:
         if rotation % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
 
+        check_active(display_bus)
+        self._deinited = False
+        self._display_resource = display_bus
         self._refreshing = False
+        self._stop_sequence_offset = 0
         color_depth = 1
         core_grayscale = True
         # Disable while initializing
@@ -241,10 +253,6 @@ class EPaperDisplay:
         if not circuitpython_splash._in_group:  # pylint: disable=protected-access
             self._set_root_group(circuitpython_splash)
 
-        from displayio import (  # pylint: disable=import-outside-toplevel, cyclic-import
-            allocate_display,
-        )
-
         allocate_display(self)
 
     @staticmethod
@@ -256,6 +264,7 @@ class EPaperDisplay:
         if not ok:
             raise ValueError("Group already used")
 
+    @requires_active
     def update_refresh_mode(
         self, start_sequence: ReadableBuffer, seconds_per_frame: float
     ) -> None:
@@ -264,6 +273,7 @@ class EPaperDisplay:
         self._start_sequence = bytearray(start_sequence)
         self._milliseconds_per_frame = seconds_per_frame * 1000
 
+    @requires_active
     def refresh(self) -> None:
         """Refreshes the display immediately or raises an exception if too soon. Use
         ``time.sleep(display.time_to_refresh)`` to sleep until a refresh can occur.
@@ -272,13 +282,10 @@ class EPaperDisplay:
             raise RuntimeError("Refresh too soon")
 
     def _refresh(self) -> bool:
-        if self._refreshing and self._busy is not None:
-            if self._busy.value != self._busy_state:
-                self._ticks_disabled = True
-                self._refreshing = False
-                self._send_command_sequence(False, self._stop_sequence)
-            else:
-                return False
+        if self._refreshing and self._refresh_ready_to_stop():
+            self._complete_refresh(wait_for_bus=False)
+        if self._refreshing:
+            return False
         if self._core.current_group is None:
             return True
         # Refresh at seconds per frame rate
@@ -292,34 +299,79 @@ class EPaperDisplay:
         areas_to_refresh = self._get_refresh_areas()
         if not areas_to_refresh:
             return True
+        return self._run_refresh(areas_to_refresh)
 
-        if self._acep:
+    def _run_refresh(self, areas_to_refresh: list[Area]) -> bool:
+        """Send a frame, leaving it dirty for retry if a write fails."""
+        try:
+            if self._acep:
+                self._start_refresh()
+                if not self._clean_area():
+                    return False
+                self._finish_refresh()
+                while self._refreshing:
+                    wait_for_background()
+                    check_active(self)
+
             self._start_refresh()
-            self._clean_area()
+            if not all(self._refresh_area(area) for area in areas_to_refresh):
+                return False
             self._finish_refresh()
-            while self._refreshing:
-                # TODO: Add something here that can change self._refreshing
-                # or add something in _background()
-                pass
+            return True
+        finally:
+            if self._core.refresh_in_progress:
+                self._core.full_refresh = True
+                self._core.refresh_in_progress = False
 
-        self._start_refresh()
-        for area in areas_to_refresh:
-            self._refresh_area(area)
-        self._finish_refresh()
+    def deinit(self) -> None:
+        """Release this display and its display bus if no other display uses it.
 
-        return True
+        If a busy pin is configured, wait for the panel to finish an active refresh
+        before sending its stop sequence.
+
+        The SPI or I2C object passed to the display bus remains open.
+        """
+        deinit_display(self)
+
+    def _stop_refresh_for_release(self) -> None:
+        if not self._stop_sequence_offset:
+            self._wait_for_busy()
+        # The stop sequence can assert busy again as the panel goes to sleep.
+        self._complete_refresh()
+
+    def _complete_refresh(self, *, wait_for_bus=True) -> None:
+        # A caller may be using the borrowed bus. Resume any partial stop sequence
+        # at the next command instead of starting it over or marking it complete.
+        self._stop_sequence_offset = self._send_command_sequence(
+            False,
+            self._stop_sequence,
+            start=self._stop_sequence_offset,
+            wait_for_bus=wait_for_bus,
+        )
+        if self._stop_sequence_offset >= len(self._stop_sequence):
+            self._ticks_disabled = True
+            self._refreshing = False
+
+    def _refresh_ready_to_stop(self) -> bool:
+        if self._stop_sequence_offset:
+            return True
+        if self._busy is not None:
+            return self._busy.value != self._busy_state
+        return time.monotonic() * 1000 - self._core.last_refresh > self._refresh_time_ms
 
     def _release(self) -> None:
         """Release the display and free its resources"""
-        if self._refreshing:
-            self._wait_for_busy()
-            self._ticks_disabled = True
-            self._refreshing = False
-            # Run stop sequence but don't wait for busy because busy is set when sleeping
-            self._send_command_sequence(False, self._stop_sequence)
-        self._core.release_display_core()
+        refreshing = self._refreshing
+        self._ticks_disabled = True
+        self._refreshing = False
+        actions = [self._stop_refresh_for_release] if refreshing else []
+        actions.append(self._core.release_display_core)
         if self._busy is not None:
-            self._busy.deinit()
+            actions.append(self._busy.deinit)
+        try:
+            cleanup_all(actions)
+        finally:
+            self._busy = None
 
     def _background(self) -> None:
         """Run background refresh tasks."""
@@ -331,22 +383,8 @@ class EPaperDisplay:
         if self._ticks_disabled:
             return
 
-        if self._refreshing:
-            refresh_done = False
-            if self._busy is not None:
-                busy = self._busy.value
-                refresh_done = busy == self._busy_state
-            else:
-                refresh_done = (
-                    time.monotonic() * 1000 - self._core.last_refresh
-                    > self._refresh_time_ms
-                )
-
-            if refresh_done:
-                self._ticks_disabled = True
-                self._refreshing = False
-                # Run stop sequence but don't wait for busy because busy is set when sleeping
-                self._send_command_sequence(False, self._stop_sequence)
+        if self._refreshing and self._refresh_ready_to_stop():
+            self._complete_refresh(wait_for_bus=False)
 
     def _get_refresh_areas(self) -> list[Area]:
         """Get a list of areas to be refreshed"""
@@ -403,16 +441,22 @@ class EPaperDisplay:
             passes = 2
         for pass_index in range(passes):
             remaining_rows = clipped.height()
-            if self._core.row_command != NO_COMMAND:
-                self._core.set_region_to_update(clipped)
+            if (
+                self._core.row_command != NO_COMMAND
+                and not self._core.set_region_to_update(clipped)
+            ):
+                return False
 
             write_command = self._write_black_ram_command
             if pass_index == 1:
                 write_command = self._write_color_ram_command
 
-            self._core.begin_transaction()
-            self._core.send(DISPLAY_COMMAND, self._chip_select, bytes([write_command]))
-            self._core.end_transaction()
+            with self._core.transaction() as acquired:
+                if not acquired:
+                    return False
+                self._core.send(
+                    DISPLAY_COMMAND, self._chip_select, bytes([write_command])
+                )
 
             for subrect_index in range(subrectangles):
                 subrectangle = Area(
@@ -454,21 +498,25 @@ class EPaperDisplay:
                     for i in range(buffer_size):
                         buffer[i] = ~buffer[i]
 
-                if not self._core.begin_transaction():
-                    # Can't acquire display bus; skip the rest of the data. Try next display.
-                    return False
-                self._core.send(
-                    DISPLAY_DATA,
-                    self._chip_select,
-                    buffer.tobytes()[:subrectangle_size_bytes],
-                )
-                self._core.end_transaction()
+                with self._core.transaction() as acquired:
+                    if not acquired:
+                        return False
+                    self._core.send(
+                        DISPLAY_DATA,
+                        self._chip_select,
+                        buffer.tobytes()[:subrectangle_size_bytes],
+                    )
         return True
 
     def _send_command_sequence(
-        self, should_wait_for_busy: bool, sequence: ReadableBuffer
-    ) -> None:
-        i = 0
+        self,
+        should_wait_for_busy: bool,
+        sequence: ReadableBuffer,
+        *,
+        start=0,
+        wait_for_bus=True,
+    ) -> int:
+        i = start
         while i < len(sequence):
             command = sequence[i]
             data_size = sequence[i + 1]
@@ -479,17 +527,16 @@ class EPaperDisplay:
                 data_size = ((data_size & ~DELAY) << 8) + sequence[i + 2]
                 data = sequence[i + 3 : i + 3 + data_size]
 
-            self._core.begin_transaction()
-            self._core.send(
-                DISPLAY_COMMAND, CHIP_SELECT_TOGGLE_EVERY_BYTE, bytes([command])
-            )
-            if data_size > 0:
+            with self._core.transaction(timeout=1 if wait_for_bus else 0) as acquired:
+                if not acquired:
+                    if wait_for_bus:
+                        raise RuntimeError("Could not acquire the e-paper display bus")
+                    return i
                 self._core.send(
-                    DISPLAY_DATA,
-                    CHIP_SELECT_UNTOUCHED,
-                    bytes(data),
+                    DISPLAY_COMMAND, CHIP_SELECT_TOGGLE_EVERY_BYTE, bytes([command])
                 )
-            self._core.end_transaction()
+                if data_size > 0:
+                    self._core.send(DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data))
             delay_time_ms = 0
             if delay:
                 data_size += 1
@@ -502,6 +549,7 @@ class EPaperDisplay:
             i += 2 + data_size
             if self._two_byte_sequence_length:
                 i += 1
+        return i
 
     def _start_refresh(self) -> None:
         # Run start sequence
@@ -515,6 +563,7 @@ class EPaperDisplay:
         self._send_command_sequence(False, self._refresh_sequence)
         self._ticks_disabled = False
         self._refreshing = True
+        self._stop_sequence_offset = 0
         self._core.finish_refresh()
 
     def _wait_for_busy(self) -> None:
@@ -527,24 +576,29 @@ class EPaperDisplay:
         height = self._core.height
 
         buffer = bytearray([0x77] * (width // 2))
-        self._core.begin_transaction()
-        self._core.send(
-            DISPLAY_COMMAND, self._chip_select, bytes([self._write_black_ram_command])
-        )
-        self._core.end_transaction()
-        for _ in range(height):
-            if not self._core.begin_transaction():
+        with self._core.transaction() as acquired:
+            if not acquired:
                 return False
-            self._core.send(DISPLAY_DATA, self._chip_select, buffer)
-            self._core.end_transaction()
+            self._core.send(
+                DISPLAY_COMMAND,
+                self._chip_select,
+                bytes([self._write_black_ram_command]),
+            )
+        for _ in range(height):
+            with self._core.transaction() as acquired:
+                if not acquired:
+                    return False
+                self._core.send(DISPLAY_DATA, self._chip_select, buffer)
         return True
 
     @property
+    @requires_active
     def rotation(self) -> int:
         """The rotation of the display as an int in degrees"""
         return self._core.rotation
 
     @rotation.setter
+    @requires_active
     def rotation(self, value: int) -> None:
         if value % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
@@ -559,6 +613,7 @@ class EPaperDisplay:
             )
 
     @property
+    @requires_active
     def time_to_refresh(self) -> float:
         """Time, in fractional seconds, until the ePaper display can be refreshed."""
         if self._core.last_refresh == 0:
@@ -571,27 +626,32 @@ class EPaperDisplay:
         return self._milliseconds_per_frame - elapsed_time
 
     @property
+    @requires_active
     def busy(self) -> bool:
         """True when the display is refreshing. This uses the ``busy_pin`` when available or the
         ``refresh_time`` otherwise."""
         return self._refreshing
 
     @property
+    @requires_active
     def width(self) -> int:
         """Display Width"""
         return self._core.width
 
     @property
+    @requires_active
     def height(self) -> int:
         """Display Height"""
         return self._core.height
 
     @property
+    @requires_active
     def bus(self) -> _DisplayBus:
         """Current Display Bus"""
         return self._core.get_bus()
 
     @property
+    @requires_active
     def root_group(self) -> Group:
         """The root group on the epaper display.
         If the root group is set to ``None``, no output will be shown.
@@ -599,5 +659,6 @@ class EPaperDisplay:
         return self._core.current_group
 
     @root_group.setter
+    @requires_active
     def root_group(self, new_group: Group) -> None:
         self._set_root_group(new_group)
