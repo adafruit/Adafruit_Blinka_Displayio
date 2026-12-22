@@ -50,6 +50,10 @@ __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
 
 
+def _optional_command(command: Optional[int]) -> int:
+    return NO_COMMAND if command is None else command
+
+
 class EPaperDisplay:
     # pylint: disable=too-many-instance-attributes, too-many-statements
     """Manage updating an epaper display over a display bus
@@ -84,6 +88,7 @@ class EPaperDisplay:
         write_color_ram_command: Optional[int] = None,
         color_bits_inverted: bool = False,
         highlight_color: int = 0x000000,
+        highlight_color2: int = 0x000000,
         refresh_display_command: Union[int, ReadableBuffer],
         refresh_time: float = 40,
         busy_pin: Optional[microcontroller.Pin] = None,
@@ -92,6 +97,7 @@ class EPaperDisplay:
         always_toggle_chip_select: bool = False,
         grayscale: bool = False,
         advanced_color_epaper: bool = False,
+        spectra6: bool = False,
         two_byte_sequence_length: bool = False,
         start_up_time: float = 0,
         address_little_endian: bool = False,
@@ -108,6 +114,9 @@ class EPaperDisplay:
         the parameters specifies the delay duration in milliseconds. The value 0xff will lead to an
         extra long 500 ms delay instead of 255 ms. The next byte will begin a new command
         definition.
+
+        For four-color and Spectra 6 panels, specify both window commands or omit
+        both for a full-frame panel.
 
         :param display_bus: The bus that the display is connected to
         :type _DisplayBus: fourwire.FourWire or paralleldisplaybus.ParallelBus
@@ -135,6 +144,9 @@ class EPaperDisplay:
         :param bool color_bits_inverted: True if 0 bits are used to show the color. Otherwise, 1
             means to show color.
         :param int highlight_color: RGB888 of source color to highlight with third ePaper color.
+        :param int highlight_color2: RGB888 of source color to highlight with the fourth
+            ePaper color. Requires both highlights and a single packed two-bit RAM
+            (``write_color_ram_command=None``).
         :param int refresh_display_command: Command used to start a display refresh. Single int
             or byte-packed command sequence
         :param float refresh_time: Time it takes to refresh the display before the stop_sequence
@@ -146,6 +158,8 @@ class EPaperDisplay:
         :param bool grayscale: When true, the color ram is the low bit of 2-bit grayscale
         :param bool advanced_color_epaper: When true, the display is a 7-color advanced color
             epaper (ACeP)
+        :param bool spectra6: When true, use the 6-color Spectra 6 pixel codes instead of ACeP
+            codes. Do not combine this mode with highlight colors.
         :param bool two_byte_sequence_length: When true, use two bytes to define sequence length
         :param float start_up_time: Time to wait after reset before sending commands
         :param bool address_little_endian: Send the least significant byte (not bit) of
@@ -161,8 +175,24 @@ class EPaperDisplay:
         else:
             raise ValueError("Invalid refresh_display_command")
 
-        if write_color_ram_command is None:
-            write_color_ram_command = NO_COMMAND
+        write_color_ram_command = _optional_command(write_color_ram_command)
+        column_command = _optional_command(set_column_window_command)
+        row_command = _optional_command(set_row_window_command)
+
+        fourcolor = bool(highlight_color2)
+        packed_color = advanced_color_epaper or spectra6
+        if fourcolor and (
+            not highlight_color or write_color_ram_command != NO_COMMAND or packed_color
+        ):
+            raise ValueError(
+                "highlight_color2 requires two highlights and one two-bit RAM"
+            )
+        if spectra6 and highlight_color:
+            raise ValueError("Spectra 6 does not use highlight colors")
+        if (fourcolor or spectra6) and (
+            (column_command == NO_COMMAND) != (row_command == NO_COMMAND)
+        ):
+            raise ValueError("Specify both window commands or omit both")
 
         if rotation % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
@@ -172,15 +202,11 @@ class EPaperDisplay:
         self._display_resource = display_bus
         self._refreshing = False
         self._stop_sequence_offset = 0
-        color_depth = 1
-        core_grayscale = True
         # Disable while initializing
         self._ticks_disabled = True
 
-        if advanced_color_epaper:
-            color_depth = 4
-            grayscale = False
-            core_grayscale = False
+        color_depth = 4 if packed_color else (2 if fourcolor else 1)
+        grayscale = grayscale and not (packed_color or fourcolor)
 
         self._core = _DisplayCore(
             bus=display_bus,
@@ -192,34 +218,37 @@ class EPaperDisplay:
             rowstart=rowstart,
             rotation=rotation,
             color_depth=color_depth,
-            grayscale=core_grayscale,
+            grayscale=not (packed_color or fourcolor),
             pixels_in_byte_share_row=True,
             bytes_per_cell=1,
             reverse_pixels_in_byte=True,
             reverse_bytes_in_word=True,
-            column_command=set_column_window_command,
-            row_command=set_row_window_command,
-            set_current_column_command=set_current_column_command,
-            set_current_row_command=set_current_row_command,
+            column_command=column_command,
+            row_command=row_command,
+            set_current_column_command=_optional_command(set_current_column_command),
+            set_current_row_command=_optional_command(set_current_row_command),
             data_as_commands=False,
             always_toggle_chip_select=always_toggle_chip_select,
             sh1107_addressing=False,
             address_little_endian=address_little_endian,
         )
 
-        if highlight_color != 0x000000:
-            self._core.colorspace.tricolor = True
-            self._core.colorspace.tricolor_hue = ColorConverter._compute_hue(
-                highlight_color
+        colorspace = self._core.colorspace
+        if highlight_color:
+            colorspace.tricolor = not fourcolor
+            colorspace.tricolor_hue = ColorConverter._compute_hue(
+                highlight_color, truncate_negative=fourcolor
             )
-            self._core.colorspace.tricolor_luma = ColorConverter._compute_luma(
-                highlight_color
+            colorspace.tricolor_luma = ColorConverter._compute_luma(highlight_color)
+        if fourcolor:
+            colorspace.fourcolor = True
+            colorspace.fourcolor_hue = ColorConverter._compute_hue(
+                highlight_color2, truncate_negative=True
             )
-        else:
-            self._core.colorspace.tricolor = False
-
-        self._acep = advanced_color_epaper
-        self._core.colorspace.sevencolor = advanced_color_epaper
+        colorspace.sixcolor = spectra6
+        colorspace.sevencolor = advanced_color_epaper
+        # Both four-bit formats use the ACeP cleaning cycle.
+        self._acep = packed_color
         self._write_black_ram_command = write_black_ram_command
         self._black_bits_inverted = black_bits_inverted
         self._write_color_ram_command = write_color_ram_command
@@ -313,6 +342,7 @@ class EPaperDisplay:
 
     def _run_refresh(self, areas_to_refresh: list[Area]) -> bool:
         """Send a frame, leaving it dirty for retry if a write fails."""
+        frame_sent = False
         try:
             if self._acep:
                 self._start_refresh()
@@ -327,9 +357,12 @@ class EPaperDisplay:
             if not all(self._refresh_area(area) for area in areas_to_refresh):
                 return False
             self._finish_refresh()
+            frame_sent = True
             return True
         finally:
-            if self._core.refresh_in_progress:
+            # A clean may already have cleared the scene's dirty areas. An
+            # incomplete draw still needs a full repaint, even with no changes.
+            if self._core.refresh_in_progress or (self._acep and not frame_sent):
                 self._core.full_refresh = True
                 self._core.refresh_in_progress = False
 
@@ -405,14 +438,12 @@ class EPaperDisplay:
                 self._core.current_group._prepare_full_refresh()  # pylint: disable=protected-access
             areas.append(self._core.area)
             return areas
-        first_area = None
         if self._core.current_group is not None:
             self._core.current_group._get_refresh_areas(  # pylint: disable=protected-access
                 areas
             )
-            first_area = areas[0]
-        if first_area is not None and self._core.row_command == NO_COMMAND:
-            # Do a full refresh if the display doesn't support partial updates
+        if areas and (self._acep or self._core.row_command == NO_COMMAND):
+            # Repaint the entire panel if we clean it first or have no windows.
             areas = [self._core.area]
         return areas
 
@@ -486,7 +517,7 @@ class EPaperDisplay:
                 buffer = memoryview(bytearray([0] * (buffer_size * 4))).cast("I")
                 mask = memoryview(bytearray([0] * (mask_length * 4))).cast("I")
 
-                if not self._acep:
+                if not self._acep and not self._core.colorspace.fourcolor:
                     self._core.colorspace.grayscale = True
                     self._core.colorspace.grayscale_bit = 7
                 if pass_index == 1:
@@ -496,7 +527,7 @@ class EPaperDisplay:
                     elif self._core.colorspace.tricolor:
                         self._core.colorspace.grayscale = False
                         self._core.fill_area(subrectangle, mask, buffer)
-                    elif self._core.colorspace.sevencolor:
+                    elif self._acep:
                         self._core.fill_area(subrectangle, mask, buffer)
                 else:
                     self._core.fill_area(subrectangle, mask, buffer)
@@ -506,7 +537,7 @@ class EPaperDisplay:
                     pass_index == 0 and self._black_bits_inverted
                 ):
                     for i in range(buffer_size):
-                        buffer[i] = ~buffer[i]
+                        buffer[i] ^= 0xFFFFFFFF
 
                 with self._core.transaction() as acquired:
                     if not acquired:
@@ -583,10 +614,17 @@ class EPaperDisplay:
                 time.sleep(0.001)
 
     def _clean_area(self) -> bool:
-        width = self._core.width
-        height = self._core.height
+        area = Area()
+        # Use the same byte-aligned physical bounds as the draw pass.
+        if not self._core.clip_area(self._core.area, area):
+            return True
+        if (
+            self._core.row_command != NO_COMMAND
+            and not self._core.set_region_to_update(area)
+        ):
+            return False
 
-        buffer = bytearray([0x77] * (width // 2))
+        buffer = bytearray([0x77] * (area.width() // 2))
         with self._core.transaction() as acquired:
             if not acquired:
                 return False
@@ -595,7 +633,7 @@ class EPaperDisplay:
                 self._chip_select,
                 bytes([self._write_black_ram_command]),
             )
-        for _ in range(height):
+        for _ in range(area.height()):
             with self._core.transaction() as acquired:
                 if not acquired:
                     return False
