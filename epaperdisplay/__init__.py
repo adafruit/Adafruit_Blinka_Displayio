@@ -626,15 +626,17 @@ class EPaperDisplay:
     @property
     @requires_active
     def time_to_refresh(self) -> float:
-        """Time, in fractional seconds, until the ePaper display can be refreshed."""
-        if self._core.last_refresh == 0:
-            return 0
+        """Fractional seconds remaining in the minimum refresh interval.
 
-        # Refresh at seconds per frame rate
-        elapsed_time = time.monotonic() * 1000 - self._core.last_refresh
-        if elapsed_time > self._milliseconds_per_frame:
-            return 0
-        return self._milliseconds_per_frame - elapsed_time
+        Check ``busy`` separately to see whether a refresh is still in progress.
+        """
+        if self._core.last_refresh == 0:
+            return 0.0
+
+        elapsed_ms = time.monotonic() * 1000 - self._core.last_refresh
+        if elapsed_ms >= self._milliseconds_per_frame:
+            return 0.0
+        return (self._milliseconds_per_frame - elapsed_ms) / 1000.0
 
     @property
     @requires_active
