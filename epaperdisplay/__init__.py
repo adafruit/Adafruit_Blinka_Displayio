@@ -263,12 +263,25 @@ class EPaperDisplay:
 
     @requires_active
     def update_refresh_mode(
-        self, start_sequence: ReadableBuffer, seconds_per_frame: float
+        self,
+        start_sequence: ReadableBuffer,
+        seconds_per_frame: float = 180,
+        *,
+        refresh_sequence: Optional[ReadableBuffer] = None,
     ) -> None:
-        """Updates the ``start_sequence`` and ``seconds_per_frame`` parameters to enable
-        varying the refresh mode of the display."""
-        self._start_sequence = bytearray(start_sequence)
-        self._milliseconds_per_frame = seconds_per_frame * 1000
+        """Change which commands and minimum interval are used for future refreshes.
+
+        :param start_sequence: Packed commands to initialize the display.
+        :param float seconds_per_frame: Minimum number of seconds between refreshes.
+        :param refresh_sequence: Packed commands to trigger the refresh, in the same
+            format as ``start_sequence``. When None, keep the current refresh sequence.
+        """
+        new_start = bytearray(start_sequence)
+        milliseconds_per_frame = seconds_per_frame * 1000
+        if refresh_sequence is not None:
+            self._refresh_sequence = bytearray(memoryview(refresh_sequence))
+        self._start_sequence = new_start
+        self._milliseconds_per_frame = milliseconds_per_frame
 
     @requires_active
     def refresh(self) -> None:
@@ -536,8 +549,9 @@ class EPaperDisplay:
                     self._core.send(DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data))
             delay_time_ms = 0
             if delay:
+                header_size = 3 if self._two_byte_sequence_length else 2
+                delay_time_ms = sequence[i + header_size + data_size]
                 data_size += 1
-                delay_time_ms = sequence[i + 1 + data_size]
                 if delay_time_ms == 255:
                     delay_time_ms = 500
             time.sleep(delay_time_ms / 1000)
