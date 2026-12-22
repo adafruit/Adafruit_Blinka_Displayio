@@ -128,6 +128,27 @@ individual characters. An optional separate status bar displays OSC 0 titles.
 .. automodule:: busdisplay
     :members:
 
+Bus display backlights
+----------------------
+
+Pass either ``backlight_pin`` to let the display create a backlight, or
+``backlight`` to use an existing ``PWMOut`` or output-configured
+``DigitalInOut``. Use ``brightness`` to control the output and
+``backlight_on_high=False`` for an active-low backlight.
+
+When creating a backlight from a pin, ``backlight_pwm_frequency`` selects
+the PWM frequency in Hz. Blinka retains its 100 Hz default, rather than
+CircuitPython's 50 kHz, for compatibility with software PWM. This option
+does not change the frequency of an existing output.
+
+PWM backlights require a backend with CircuitPython-compatible 16-bit duty
+cycles. Blinka's Rockchip PWM backend uses fractional duty cycles instead;
+use an output-configured ``DigitalInOut`` for on/off backlight control there.
+
+``display.backlight`` returns the supplied object, or ``None`` for a
+pin-created backlight. Releasing a display does not turn off, reconfigure,
+or deinitialize a supplied object.
+
 .. automodule:: framebufferio
     :members:
 
