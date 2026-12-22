@@ -18,6 +18,8 @@ epaperdisplay for Blinka
 """
 
 import time
+from math import isfinite
+from operator import index
 from typing import Optional, Union
 import microcontroller
 from digitalio import DigitalInOut
@@ -49,9 +51,30 @@ from displayio._constants import (
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
 
+_BUSY_ASSERT_SECONDS = 0.002
+_BUSY_TIMEOUT_SECONDS = 30
+_FrameData = list[tuple[Area, list[bytes]]]
+
 
 def _optional_command(command: Optional[int]) -> int:
     return NO_COMMAND if command is None else command
+
+
+def _previous_command(command, *, current, stop, monochrome, window_pair, refresh_time):
+    if command is None:
+        return NO_COMMAND
+    command = index(command)
+    if not 0 <= command <= 0xFF or command == current:
+        raise ValueError("write_previous_ram_command must be a distinct command byte")
+    if not monochrome:
+        raise ValueError("Previous-image RAM requires a single monochrome plane")
+    if not window_pair:
+        raise ValueError("Specify both window commands or omit both")
+    if not stop:
+        raise ValueError("Previous-image RAM requires a nonempty stop_sequence")
+    if not isfinite(refresh_time * 1000) or refresh_time < 0:
+        raise ValueError("refresh_time must be finite and nonnegative")
+    return command
 
 
 class EPaperDisplay:
@@ -87,6 +110,7 @@ class EPaperDisplay:
         black_bits_inverted: bool = False,
         write_color_ram_command: Optional[int] = None,
         color_bits_inverted: bool = False,
+        write_previous_ram_command: Optional[int] = None,
         highlight_color: int = 0x000000,
         highlight_color2: int = 0x000000,
         refresh_display_command: Union[int, ReadableBuffer],
@@ -143,6 +167,11 @@ class EPaperDisplay:
             region
         :param bool color_bits_inverted: True if 0 bits are used to show the color. Otherwise, 1
             means to show color.
+        :param int write_previous_ram_command: On a supported single-plane monochrome panel,
+            copy the transmitted image into previous-image RAM after an update. This makes
+            ``refresh()`` wait for the panel. Requires a nonempty ``stop_sequence`` to commit
+            the last RAM byte and a panel-specific, balanced waveform; this option does not
+            change the waveform or enable lagged updates.
         :param int highlight_color: RGB888 of source color to highlight with third ePaper color.
         :param int highlight_color2: RGB888 of source color to highlight with the fourth
             ePaper color. Requires both highlights and a single packed two-bit RAM
@@ -181,6 +210,23 @@ class EPaperDisplay:
 
         fourcolor = bool(highlight_color2)
         packed_color = advanced_color_epaper or spectra6
+        window_pair = (column_command == NO_COMMAND) == (row_command == NO_COMMAND)
+        stop_sequence = (
+            stop_sequence
+            if write_previous_ram_command is None
+            else bytes(memoryview(stop_sequence))
+        )
+        previous_command = _previous_command(
+            write_previous_ram_command,
+            current=write_black_ram_command,
+            stop=stop_sequence,
+            monochrome=(
+                write_color_ram_command == NO_COMMAND
+                and not (highlight_color or fourcolor or packed_color or grayscale)
+            ),
+            window_pair=window_pair,
+            refresh_time=refresh_time,
+        )
         if fourcolor and (
             not highlight_color or write_color_ram_command != NO_COMMAND or packed_color
         ):
@@ -189,9 +235,7 @@ class EPaperDisplay:
             )
         if spectra6 and highlight_color:
             raise ValueError("Spectra 6 does not use highlight colors")
-        if (fourcolor or spectra6) and (
-            (column_command == NO_COMMAND) != (row_command == NO_COMMAND)
-        ):
+        if (fourcolor or spectra6) and not window_pair:
             raise ValueError("Specify both window commands or omit both")
 
         if rotation % 90 != 0:
@@ -253,6 +297,8 @@ class EPaperDisplay:
         self._black_bits_inverted = black_bits_inverted
         self._write_color_ram_command = write_color_ram_command
         self._color_bits_inverted = color_bits_inverted
+        self._write_previous_ram_command = previous_command
+        self._previous_pending = False
         self._refresh_time_ms = refresh_time * 1000
         self._busy_state = busy_state
         self._milliseconds_per_frame = seconds_per_frame * 1000
@@ -316,12 +362,19 @@ class EPaperDisplay:
     def refresh(self) -> None:
         """Refreshes the display immediately or raises an exception if too soon. Use
         ``time.sleep(display.time_to_refresh)`` to sleep until a refresh can occur.
+
+        With ``write_previous_ram_command``, this waits for the update and copies
+        the transmitted pixels to previous-image RAM before returning.
         """
         if not self._refresh():
             raise RuntimeError("Refresh too soon")
 
     def _refresh(self) -> bool:
-        if self._refreshing and self._refresh_ready_to_stop():
+        if (
+            self._refreshing
+            and not self._previous_pending
+            and self._refresh_ready_to_stop()
+        ):
             self._complete_refresh(wait_for_bus=False)
         if self._refreshing:
             return False
@@ -343,6 +396,7 @@ class EPaperDisplay:
     def _run_refresh(self, areas_to_refresh: list[Area]) -> bool:
         """Send a frame, leaving it dirty for retry if a write fails."""
         frame_sent = False
+        previous = [] if self._write_previous_ram_command != NO_COMMAND else None
         try:
             if self._acep:
                 self._start_refresh()
@@ -354,15 +408,20 @@ class EPaperDisplay:
                     check_active(self)
 
             self._start_refresh()
-            if not all(self._refresh_area(area) for area in areas_to_refresh):
+            if not all(self._refresh_area(area, previous) for area in areas_to_refresh):
                 return False
-            self._finish_refresh()
+            if previous is None:
+                self._finish_refresh()
+            else:
+                self._finish_with_previous(previous)
             frame_sent = True
             return True
         finally:
             # A clean may already have cleared the scene's dirty areas. An
             # incomplete draw still needs a full repaint, even with no changes.
-            if self._core.refresh_in_progress or (self._acep and not frame_sent):
+            if self._core.refresh_in_progress or (
+                (self._acep or previous is not None) and not frame_sent
+            ):
                 self._core.full_refresh = True
                 self._core.refresh_in_progress = False
 
@@ -378,7 +437,10 @@ class EPaperDisplay:
 
     def _stop_refresh_for_release(self) -> None:
         if not self._stop_sequence_offset:
-            self._wait_for_busy()
+            if self._write_previous_ram_command != NO_COMMAND:
+                self._wait_for_previous_update(cooperative=False)
+            else:
+                self._wait_for_busy()
         # The stop sequence can assert busy again as the panel goes to sleep.
         self._complete_refresh()
 
@@ -390,6 +452,7 @@ class EPaperDisplay:
             self._stop_sequence,
             start=self._stop_sequence_offset,
             wait_for_bus=wait_for_bus,
+            track_stop=self._write_previous_ram_command != NO_COMMAND,
         )
         if self._stop_sequence_offset >= len(self._stop_sequence):
             self._ticks_disabled = True
@@ -399,6 +462,14 @@ class EPaperDisplay:
         if self._stop_sequence_offset:
             return True
         if self._busy is not None:
+            # Do not mistake an initially inactive BUSY pin for a completed
+            # update if the previous-RAM wait was interrupted.
+            if (
+                self._write_previous_ram_command != NO_COMMAND
+                and time.monotonic()
+                < self._core.last_refresh / 1000 + _BUSY_ASSERT_SECONDS
+            ):
+                return False
             return self._busy.value != self._busy_state
         return time.monotonic() * 1000 - self._core.last_refresh > self._refresh_time_ms
 
@@ -423,7 +494,7 @@ class EPaperDisplay:
         if not hasattr(self, "_core"):
             return
 
-        if self._ticks_disabled:
+        if self._ticks_disabled or self._previous_pending:
             return
 
         if self._refreshing and self._refresh_ready_to_stop():
@@ -447,7 +518,7 @@ class EPaperDisplay:
             areas = [self._core.area]
         return areas
 
-    def _refresh_area(self, area: Area) -> bool:
+    def _refresh_area(self, area: Area, previous: Optional[_FrameData] = None) -> bool:
         """Redraw the area."""
         # pylint: disable=too-many-locals, too-many-branches
         clipped = Area()
@@ -476,28 +547,19 @@ class EPaperDisplay:
                 buffer_size += 1
 
         mask_length = (pixels_per_buffer // 32) + 1  # 1 bit per pixel + 1
+        chunks = [] if previous is not None else None
 
         passes = 1
         if self._write_color_ram_command != NO_COMMAND:
             passes = 2
         for pass_index in range(passes):
             remaining_rows = clipped.height()
-            if (
-                self._core.row_command != NO_COMMAND
-                and not self._core.set_region_to_update(clipped)
-            ):
-                return False
-
             write_command = self._write_black_ram_command
             if pass_index == 1:
                 write_command = self._write_color_ram_command
 
-            with self._core.transaction() as acquired:
-                if not acquired:
-                    return False
-                self._core.send(
-                    DISPLAY_COMMAND, self._chip_select, bytes([write_command])
-                )
+            if not self._begin_ram_write(clipped, write_command):
+                return False
 
             for subrect_index in range(subrectangles):
                 subrectangle = Area(
@@ -539,14 +601,32 @@ class EPaperDisplay:
                     for i in range(buffer_size):
                         buffer[i] ^= 0xFFFFFFFF
 
-                with self._core.transaction() as acquired:
-                    if not acquired:
-                        return False
-                    self._core.send(
-                        DISPLAY_DATA,
-                        self._chip_select,
-                        buffer.tobytes()[:subrectangle_size_bytes],
-                    )
+                data = buffer.tobytes()[:subrectangle_size_bytes]
+                if not self._send_ram_data(data):
+                    return False
+                if chunks is not None:
+                    chunks.append(data)
+        if previous is not None:
+            previous.append((clipped, chunks))
+        return True
+
+    def _begin_ram_write(self, area: Area, command: int) -> bool:
+        if (
+            self._core.row_command != NO_COMMAND
+            and not self._core.set_region_to_update(area)
+        ):
+            return False
+        with self._core.transaction() as acquired:
+            if not acquired:
+                return False
+            self._core.send(DISPLAY_COMMAND, self._chip_select, bytes([command]))
+        return True
+
+    def _send_ram_data(self, data: bytes) -> bool:
+        with self._core.transaction() as acquired:
+            if not acquired:
+                return False
+            self._core.send(DISPLAY_DATA, self._chip_select, data)
         return True
 
     def _send_command_sequence(
@@ -556,6 +636,7 @@ class EPaperDisplay:
         *,
         start=0,
         wait_for_bus=True,
+        track_stop=False,
     ) -> int:
         i = start
         while i < len(sequence):
@@ -591,6 +672,10 @@ class EPaperDisplay:
             i += 2 + data_size
             if self._two_byte_sequence_length:
                 i += 1
+            if track_stop:
+                # A completed stop command can put the panel to sleep and
+                # assert BUSY. Preserve progress even if the next write fails.
+                self._stop_sequence_offset = i
         return i
 
     def _start_refresh(self) -> None:
@@ -607,6 +692,59 @@ class EPaperDisplay:
         self._refreshing = True
         self._stop_sequence_offset = 0
         self._core.finish_refresh()
+
+    def _finish_with_previous(self, previous: _FrameData) -> None:
+        # Protect against stopping or starting a frame while the cooperative
+        # wait releases the registry lock. A partial trigger is still treated
+        # as an in-flight panel update for cleanup.
+        self._previous_pending = True
+        self._refreshing = True
+        self._stop_sequence_offset = 0
+        self._ticks_disabled = False
+        try:
+            try:
+                self._send_command_sequence(False, self._refresh_sequence)
+            finally:
+                self._core.last_refresh = time.monotonic() * 1000
+            # Consume the transmitted scene now, not after the wait: later
+            # changes are for the next frame. Keep timing from the trigger.
+            refresh_start = self._core.last_refresh
+            self._core.finish_refresh()
+            self._core.last_refresh = refresh_start
+            self._wait_for_previous_update(cooperative=True)
+            for area, chunks in previous:
+                if not self._begin_ram_write(
+                    area, self._write_previous_ram_command
+                ) or not all(self._send_ram_data(chunk) for chunk in chunks):
+                    raise RuntimeError("Could not write previous-image RAM")
+        finally:
+            self._previous_pending = False
+
+    def _wait_for_previous_update(self, *, cooperative: bool) -> None:
+        def pause():
+            if cooperative:
+                wait_for_background()
+                check_active(self)
+            else:
+                time.sleep(0.001)
+
+        start = self._core.last_refresh / 1000
+        if self._busy is None:
+            deadline = start + self._refresh_time_ms / 1000
+            while time.monotonic() < deadline:
+                pause()
+            return
+
+        # BUSY may assert shortly after the trigger. Only then is an idle
+        # reading evidence that the update has completed.
+        while self._busy.value != self._busy_state:
+            if time.monotonic() >= start + _BUSY_ASSERT_SECONDS:
+                return
+            pause()
+        while self._busy.value == self._busy_state:
+            if time.monotonic() >= start + _BUSY_TIMEOUT_SECONDS:
+                raise TimeoutError("E-paper display stayed busy")
+            pause()
 
     def _wait_for_busy(self) -> None:
         if self._busy is not None:
