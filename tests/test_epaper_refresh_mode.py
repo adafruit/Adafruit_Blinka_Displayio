@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Hardware-free tests for changing an EPaperDisplay's refresh mode."""
+"""Hardware-free tests for an EPaperDisplay's refresh timing and commands."""
 
 from unittest.mock import patch
 
@@ -12,10 +12,10 @@ import test_multi_display as fixtures
 class EPaperRefreshModeTests(fixtures._DisplayTestCase):
     # pylint: disable=protected-access
 
-    def _display(self, **kwargs):
+    def _display(self, *, seconds_per_frame=0, **kwargs):
         i2c = fixtures.FakeI2C()
         bus = self.i2cdisplaybus.I2CDisplayBus(i2c, device_address=0x3D)
-        display = self._make_epaper(bus, seconds_per_frame=0, **kwargs)
+        display = self._make_epaper(bus, seconds_per_frame=seconds_per_frame, **kwargs)
         display.root_group = self.displayio.Group()
         return display, i2c.writes
 
@@ -39,6 +39,33 @@ class EPaperRefreshModeTests(fixtures._DisplayTestCase):
             display.refresh()
         self.assertIn((0x3D, b"\x80\x01"), writes)
         self.assertEqual(writes[-1], (0x3D, b"\x80\x12"))
+
+    def test_time_to_refresh_in_seconds(self):
+        display, writes = self._display(seconds_per_frame=2.5)
+        with (
+            patch.object(
+                self.epaperdisplay.time, "monotonic", return_value=10
+            ) as clock,
+            patch.object(self.epaperdisplay.time, "sleep"),
+        ):
+            before_first_refresh = display.time_to_refresh
+            display.refresh()
+
+            clock.return_value = 12.125
+            self.assertEqual(display.time_to_refresh, 0.375)
+            display.root_group = self.displayio.Group()
+            with self.assertRaisesRegex(RuntimeError, "Refresh too soon"):
+                display.refresh()
+
+            clock.return_value = 12.5
+            at_deadline = display.time_to_refresh
+            display.refresh()
+            self.assertEqual(writes.count((0x3D, b"\x80\x12")), 2)
+
+            clock.return_value = 15.5
+            for ready in (before_first_refresh, at_deadline, display.time_to_refresh):
+                self.assertIsInstance(ready, float)
+                self.assertEqual(ready, 0.0)
 
     def test_copied_sequences(self):
         display, writes = self._display()
