@@ -56,6 +56,9 @@ class ColorspaceStruct:
     reverse_pixels_in_byte: bool = False
     reverse_bytes_in_word: bool = False
     dither: bool = False
+    fourcolor: bool = False
+    fourcolor_hue: int = 0
+    sixcolor: bool = False  # Spectra 6 e-ink screens.
 
 
 @dataclass

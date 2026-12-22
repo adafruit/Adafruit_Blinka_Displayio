@@ -95,7 +95,7 @@ class ColorConverter:
         return max(red8, grn8, blu8) - min(red8, grn8, blu8)
 
     @staticmethod
-    def _compute_hue(color_rgb888: int):
+    def _compute_hue(color_rgb888: int, *, truncate_negative: bool = False):
         red8 = color_rgb888 >> 16
         grn8 = (color_rgb888 >> 8) & 0xFF
         blu8 = color_rgb888 & 0xFF
@@ -105,7 +105,12 @@ class ColorConverter:
             return 0
         hue = 0
         if max_color == red8:
-            hue = (((grn8 - blu8) * 40) // chroma) % 240
+            delta = (grn8 - blu8) * 40
+            if truncate_negative and delta < 0:
+                # The native converter truncates negative integer division toward zero.
+                hue = -(abs(delta) // chroma) % 240
+            else:
+                hue = (delta // chroma) % 240
         elif max_color == grn8:
             hue = (((blu8 - red8) + (2 * chroma)) * 40) // chroma
         elif max_color == blu8:
@@ -114,6 +119,20 @@ class ColorConverter:
             hue += 240
 
         return hue
+
+    @staticmethod
+    def _compute_sixcolor(color_rgb888: int) -> int:
+        # Spectra 6's DDX=1 panel encoding differs from ACeP.
+        if ColorConverter._compute_chroma(color_rgb888) < 64:
+            return int(ColorConverter._compute_luma(color_rgb888) >= 128)
+        hue = ColorConverter._compute_hue(color_rgb888, truncate_negative=True)
+        if 10 <= hue < 63:
+            return 0x2  # Yellow
+        if 63 <= hue < 127:
+            return 0x6  # Green
+        if 127 <= hue < 212:
+            return 0x5  # Blue
+        return 0x3  # Red
 
     @staticmethod
     def _compute_sevencolor(color_rgb888: int):
@@ -142,6 +161,18 @@ class ColorConverter:
         if luma >= 128:
             return 0x1  # White
         return 0x0  # Black
+
+    @staticmethod
+    def _compute_fourcolor(colorspace: ColorspaceStruct, color_rgb888: int) -> int:
+        if ColorConverter._compute_chroma(color_rgb888) > 16:
+            hue = ColorConverter._compute_hue(color_rgb888, truncate_negative=True)
+            diff = abs(colorspace.fourcolor_hue - hue)
+            if diff <= 10 or diff >= 220:
+                return 0x3  # Second highlight wins if both hues match.
+            diff = abs(colorspace.tricolor_hue - hue)
+            if diff <= 10 or diff >= 220:
+                return 0x2  # First highlight
+        return ColorConverter._compute_luma(color_rgb888) >> 7
 
     @staticmethod
     def _compute_tricolor(colorspace: ColorspaceStruct, pixel_hue: int) -> int:
@@ -259,6 +290,9 @@ class ColorConverter:
     ) -> None:
         # pylint: disable=too-many-return-statements, too-many-branches, too-many-statements
         pixel = input_pixel.pixel
+        if colorspace.fourcolor or colorspace.sixcolor:
+            # 32-bit image sources may include a fourth, unused byte.
+            pixel &= 0xFFFFFF
         if dither:
             rand_red = ColorConverter._dither_noise_2(
                 input_pixel.tile_x, input_pixel.tile_y
@@ -292,6 +326,10 @@ class ColorConverter:
             output_color.pixel = packed
             output_color.opaque = True
             return
+        if colorspace.fourcolor:
+            output_color.pixel = ColorConverter._compute_fourcolor(colorspace, pixel)
+            output_color.opaque = True
+            return
         if colorspace.tricolor:
             output_color.pixel = ColorConverter._compute_luma(pixel) >> (
                 8 - colorspace.depth
@@ -321,7 +359,9 @@ class ColorConverter:
             output_color.opaque = True
             return
         if colorspace.depth == 4:
-            if colorspace.sevencolor:
+            if colorspace.sixcolor:
+                packed = ColorConverter._compute_sixcolor(pixel)
+            elif colorspace.sevencolor:
                 packed = ColorConverter._compute_sevencolor(pixel)
             else:
                 packed = ColorConverter._compute_rgbd(pixel)
