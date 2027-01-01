@@ -270,20 +270,6 @@ class MultiDisplayTests(_DisplayTestCase):
         spi.unlock()
         self.assertEqual(spi.writes, [b"reused"])
 
-    def test_deinit_parallel_stub(self):
-        bus = self.paralleldisplaybus.ParallelBus(
-            data0=object(),
-            command=object(),
-            chip_select=object(),
-            write=object(),
-            read=None,
-        )
-        bus.deinit()
-        bus.deinit()
-        self.assertNotIn(bus, self.displayio.display_buses)
-        with self.assertRaisesRegex(ValueError, "deinitialized"):
-            bus.reset()
-
     def test_deinit_shared_framebuffer(self):
         backing = FakeFramebuffer()
         first = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)

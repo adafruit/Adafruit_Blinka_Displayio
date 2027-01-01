@@ -106,7 +106,9 @@ class _DisplayCore:
 
         if bus:
             if isinstance(bus, (FourWire, I2CDisplayBus, ParallelBus)):
-                self._bus_reset = bus.reset
+                self._bus_reset = (
+                    bus._reset_if_present if isinstance(bus, ParallelBus) else bus.reset
+                )
                 self._bus_free = bus._free
                 self._begin_transaction = bus._begin_transaction
                 self._send = bus._send
