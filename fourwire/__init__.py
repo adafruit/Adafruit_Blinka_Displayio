@@ -57,6 +57,10 @@ class _DigitalOutput(Protocol):
 
 _ControlPin = Union[microcontroller.Pin, _DigitalOutput]
 
+# Eight 9-bit words produce nine SPI bytes. Keep complete groups within
+# the usual 4 KiB Linux SPI transfer buffer.
+_NINE_BIT_CHUNK_SIZE = (4096 // 9) * 8
+
 
 class FourWire:
     """Manage updating a display over SPI four wire protocol in the background while
@@ -67,7 +71,7 @@ class FourWire:
         self,
         spi_bus: busio.SPI,
         *,
-        command: _ControlPin,
+        command: Optional[_ControlPin] = None,
         chip_select: Optional[_ControlPin] = None,
         reset: Optional[_ControlPin] = None,
         baudrate: int = 24000000,
@@ -81,6 +85,11 @@ class FourWire:
         supplied controls as outputs. :meth:`deinit` releases the pin objects
         created from raw pins. Supplied digital I/O objects and the SPI bus
         remain caller-owned.
+
+        Omit ``command`` or pass ``None`` to send each byte with a leading
+        command/data bit over ordinary 8-bit SPI. Supply ``chip_select``
+        to pulse CS after a padded transfer so the display discards
+        the trailing bits.
         """
         self._deinited = False
         self._owned_control_pins = []
@@ -90,7 +99,9 @@ class FourWire:
         self._phase = phase
 
         try:
-            self._dc = self._configure_control(command, False)
+            self._dc = (
+                self._configure_control(command, False) if command is not None else None
+            )
             self._chip_select = (
                 self._configure_control(chip_select, True)
                 if chip_select is not None
@@ -146,7 +157,8 @@ class FourWire:
         """
         Sends the given command value followed by the full set of data. Display state,
         such as vertical scroll, set via ``send`` may or may not be reset once the code is
-        done.
+        done. In 9-bit mode, chip select is pulsed for padding and
+        ``toggle_every_byte`` has no effect.
         """
         if not 0 <= command <= 255:
             raise ValueError("Command must be an int between 0 and 255")
@@ -170,6 +182,10 @@ class FourWire:
         chip_select: int,
         data: ReadableBuffer,
     ):
+        if self._dc is None:
+            self._send_9bit(data_type, data)
+            return
+
         self._dc.value = data_type == DISPLAY_DATA
 
         if (
@@ -183,6 +199,30 @@ class FourWire:
                 self._chip_select.value = False
         else:
             self._spi.write(data)
+
+    def _send_9bit(self, data_type: int, data: ReadableBuffer) -> None:
+        data = memoryview(data).cast("B")
+        data_bit = 0x100 if data_type == DISPLAY_DATA else 0
+
+        for offset in range(0, len(data), _NINE_BIT_CHUNK_SIZE):
+            packed = bytearray()
+            pending = 0
+            pending_bits = 0
+            for value in data[offset : offset + _NINE_BIT_CHUNK_SIZE]:
+                pending = (pending << 9) | data_bit | value
+                pending_bits += 9
+                while pending_bits >= 8:
+                    pending_bits -= 8
+                    packed.append(pending >> pending_bits)
+                    pending &= (1 << pending_bits) - 1
+            if pending_bits:
+                packed.append(pending << (8 - pending_bits))
+            self._spi.write(packed)
+
+        if len(data) % 8 and self._chip_select is not None:
+            self._chip_select.value = True
+            time.sleep(0.000001)
+            self._chip_select.value = False
 
     def _free(self) -> bool:
         """Attempt to free the bus and return False if busy"""
