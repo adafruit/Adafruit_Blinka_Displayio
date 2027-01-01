@@ -481,7 +481,7 @@ class BusDisplay:
 
     @requires_active
     def fill_row(self, y: int, buffer: WriteableBuffer) -> WriteableBuffer:
-        """Extract the pixels from a single row"""
+        """Write the pixels from row ``y`` into ``buffer`` and return it."""
         if self._core.colorspace.depth != 16:
             raise ValueError("Display must have a 16 bit colorspace.")
 
@@ -492,10 +492,15 @@ class BusDisplay:
         if pixels_per_buffer % pixels_per_word:
             buffer_size += 1
 
-        buffer = memoryview(bytearray([0] * (buffer_size * 4))).cast("I")
+        result = memoryview(buffer).cast("B")
+        if result.readonly:
+            raise TypeError("buffer must be writable")
+        row_bytes = buffer_size * 4
+        if len(result) < row_bytes:
+            raise ValueError("Buffer too small")
         mask_length = (pixels_per_buffer // 32) + 1
-        mask = memoryview(bytearray([0] * (mask_length * 4))).cast("I")
-        self._core.fill_area(area, mask, buffer)
+        mask = memoryview(bytearray(mask_length * 4)).cast("I")
+        self._core.fill_area(area, mask, result[:row_bytes].cast("I"))
         return buffer
 
     def deinit(self) -> None:
