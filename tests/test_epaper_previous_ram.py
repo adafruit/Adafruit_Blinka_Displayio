@@ -247,6 +247,61 @@ class EPaperPreviousRAMTests(fixtures._DisplayTestCase):
             finally:
                 busy.value = False
 
+    def test_interrupted_stop_delay(self):
+        """Resume the remaining delay without sending the STOP command twice."""
+        display, _, busy, raw = self._show(
+            with_busy=True, interval=1, stop_sequence=b"\x10\x80\x0a\x11\x00"
+        )
+        last_stop = b"\x80\x11"
+        write = raw.writeto
+
+        def stop_and_assert_busy(address, buffer):
+            write(address, buffer)
+            if buffer == _STOP:
+                busy.value = True
+
+        with (
+            patch.object(
+                self.epaperdisplay.time, "monotonic", return_value=10
+            ) as clock,
+            patch.object(self.epaperdisplay, "wait_for_background") as wait,
+        ):
+
+            def pass_assertion_window():
+                clock.return_value = 10.01
+
+            wait.side_effect = pass_assertion_window
+            display.refresh()
+            raw.writes.clear()
+
+            def interrupt_delay(seconds):
+                self.assertAlmostEqual(seconds, 0.01)
+                clock.return_value += 0.004
+                raise KeyboardInterrupt
+
+            try:
+                with (
+                    patch.object(raw, "writeto", side_effect=stop_and_assert_busy),
+                    patch.object(
+                        self.epaperdisplay.time, "sleep", side_effect=interrupt_delay
+                    ),
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        display.refresh()
+                self._assert_wire(raw, _STOP)
+                self.assertTrue(busy.value)
+                self.assertFalse(raw.locked)
+
+                with patch.object(self.epaperdisplay.time, "sleep") as sleep:
+                    with self.assertRaisesRegex(RuntimeError, "Refresh too soon"):
+                        display.refresh()
+                self._assert_wire(raw, _STOP, last_stop)
+                self.assertAlmostEqual(sleep.call_args_list[0].args[0], 0.006)
+                self.assertFalse(display.busy)
+                self.assertFalse(raw.locked)
+            finally:
+                busy.value = False
+
     def test_invalid_previous_ram_args(self):
         cases = (
             {"write_previous_ram_command": -1},

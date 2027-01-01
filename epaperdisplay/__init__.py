@@ -245,7 +245,7 @@ class EPaperDisplay:
         self._deinited = False
         self._display_resource = display_bus
         self._refreshing = False
-        self._stop_sequence_offset = 0
+        self._stop_sequence_progress = (0, 0.0)
         # Disable while initializing
         self._ticks_disabled = True
 
@@ -436,7 +436,7 @@ class EPaperDisplay:
         deinit_display(self)
 
     def _stop_refresh_for_release(self) -> None:
-        if not self._stop_sequence_offset:
+        if not self._stop_sequence_progress[0]:
             if self._write_previous_ram_command != NO_COMMAND:
                 self._wait_for_previous_update(cooperative=False)
             else:
@@ -447,19 +447,23 @@ class EPaperDisplay:
     def _complete_refresh(self, *, wait_for_bus=True) -> None:
         # A caller may be using the borrowed bus. Resume any partial stop sequence
         # at the next command instead of starting it over or marking it complete.
-        self._stop_sequence_offset = self._send_command_sequence(
+        offset, ready_at = self._stop_sequence_progress
+        if ready_at:
+            time.sleep(max(0, ready_at - time.monotonic()))
+        offset = self._send_command_sequence(
             False,
             self._stop_sequence,
-            start=self._stop_sequence_offset,
+            start=offset,
             wait_for_bus=wait_for_bus,
             track_stop=self._write_previous_ram_command != NO_COMMAND,
         )
-        if self._stop_sequence_offset >= len(self._stop_sequence):
+        self._stop_sequence_progress = (offset, 0.0)
+        if offset >= len(self._stop_sequence):
             self._ticks_disabled = True
             self._refreshing = False
 
     def _refresh_ready_to_stop(self) -> bool:
-        if self._stop_sequence_offset:
+        if self._stop_sequence_progress[0]:
             return True
         if self._busy is not None:
             # Do not mistake an initially inactive BUSY pin for a completed
@@ -666,16 +670,20 @@ class EPaperDisplay:
                 data_size += 1
                 if delay_time_ms == 255:
                     delay_time_ms = 500
-            time.sleep(delay_time_ms / 1000)
-            if should_wait_for_busy:
-                self._wait_for_busy()
             i += 2 + data_size
             if self._two_byte_sequence_length:
                 i += 1
+            delay_seconds = delay_time_ms / 1000
             if track_stop:
-                # A completed stop command can put the panel to sleep and
-                # assert BUSY. Preserve progress even if the next write fails.
-                self._stop_sequence_offset = i
+                # A STOP command can assert BUSY as the panel goes to sleep.
+                # Record the successful write before an interruptible delay.
+                self._stop_sequence_progress = (
+                    i,
+                    time.monotonic() + delay_seconds if delay_seconds else 0.0,
+                )
+            time.sleep(delay_seconds)
+            if should_wait_for_busy:
+                self._wait_for_busy()
         return i
 
     def _start_refresh(self) -> None:
@@ -690,7 +698,7 @@ class EPaperDisplay:
         self._send_command_sequence(False, self._refresh_sequence)
         self._ticks_disabled = False
         self._refreshing = True
-        self._stop_sequence_offset = 0
+        self._stop_sequence_progress = (0, 0.0)
         self._core.finish_refresh()
 
     def _finish_with_previous(self, previous: _FrameData) -> None:
@@ -699,7 +707,7 @@ class EPaperDisplay:
         # as an in-flight panel update for cleanup.
         self._previous_pending = True
         self._refreshing = True
-        self._stop_sequence_offset = 0
+        self._stop_sequence_progress = (0, 0.0)
         self._ticks_disabled = False
         try:
             try:
