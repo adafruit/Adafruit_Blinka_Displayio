@@ -19,7 +19,7 @@ fourwire for Blinka
 
 import time
 from contextlib import suppress
-from typing import Optional
+from typing import Optional, Union
 import digitalio
 import busio
 import microcontroller
@@ -37,8 +37,25 @@ from displayio._lifecycle import (
     requires_active,
 )
 
+try:
+    from typing import Protocol
+except ImportError:
+    from typing_extensions import Protocol
+
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
+
+
+class _DigitalOutput(Protocol):
+    """Digital control supported by DigitalInOut and GPIO expanders."""
+
+    value: bool
+
+    def switch_to_output(self, *, value: bool = False) -> None:
+        """Configure an output with the given initial value."""
+
+
+_ControlPin = Union[microcontroller.Pin, _DigitalOutput]
 
 
 class FourWire:
@@ -50,49 +67,62 @@ class FourWire:
         self,
         spi_bus: busio.SPI,
         *,
-        command: microcontroller.Pin,
-        chip_select: Optional[microcontroller.Pin] = None,
-        reset: Optional[microcontroller.Pin] = None,
+        command: _ControlPin,
+        chip_select: Optional[_ControlPin] = None,
+        reset: Optional[_ControlPin] = None,
         baudrate: int = 24000000,
         polarity: int = 0,
         phase: int = 0,
     ):
         """Create a FourWire object associated with the given pins.
 
-        Use :meth:`deinit` to release this display bus and its control pins.
-        The supplied SPI bus remains caller-owned.
+        The command, chip select, and reset controls accept raw pins or
+        digital I/O objects such as GPIO expander pins. FourWire configures the
+        supplied controls as outputs. :meth:`deinit` releases the pin objects
+        created from raw pins. Supplied digital I/O objects and the SPI bus
+        remain caller-owned.
         """
         self._deinited = False
-        self._dc = digitalio.DigitalInOut(command)
-        self._dc.switch_to_output(value=False)
-
-        if chip_select is not None:
-            self._chip_select = digitalio.DigitalInOut(chip_select)
-            self._chip_select.switch_to_output(value=True)
-        else:
-            self._chip_select = None
-
+        self._owned_control_pins = []
+        self._spi = spi_bus
         self._frequency = baudrate
         self._polarity = polarity
         self._phase = phase
 
-        if reset is not None:
-            self._reset = digitalio.DigitalInOut(reset)
-            self._reset.switch_to_output(value=True)
-            self.reset()
-        else:
-            self._reset = None
-        self._spi = spi_bus
-        allocate_display_bus(self)
+        try:
+            self._dc = self._configure_control(command, False)
+            self._chip_select = (
+                self._configure_control(chip_select, True)
+                if chip_select is not None
+                else None
+            )
+            self._reset = (
+                self._configure_control(reset, True) if reset is not None else None
+            )
+            if self._reset is not None:
+                self.reset()
+            allocate_display_bus(self)
+        except BaseException:
+            with suppress(BaseException):
+                self._release()
+            raise
+
+    def _configure_control(self, pin: _ControlPin, value: bool) -> _DigitalOutput:
+        if not callable(getattr(pin, "switch_to_output", None)):
+            pin = digitalio.DigitalInOut(pin)
+            self._owned_control_pins.append(pin)
+        pin.switch_to_output(value=value)
+        return pin
 
     def deinit(self) -> None:
-        """Release attached displays and control pins without closing the SPI bus."""
+        """Release attached displays and the control pins FourWire owns."""
         deinit_display_bus(self)
 
     def _release(self) -> None:
-        pins = (self._dc, self._chip_select, self._reset)
+        pins = self._owned_control_pins
+        self._owned_control_pins = []
         self._dc = self._chip_select = self._reset = self._spi = None
-        cleanup_all(pin.deinit for pin in pins if pin is not None)
+        cleanup_all(pin.deinit for pin in pins)
 
     @requires_active
     def reset(self) -> None:
