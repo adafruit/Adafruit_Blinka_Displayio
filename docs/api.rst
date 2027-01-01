@@ -149,6 +149,19 @@ use an output-configured ``DigitalInOut`` for on/off backlight control there.
 pin-created backlight. Releasing a display does not turn off, reconfigure,
 or deinitialize a supplied object.
 
+E-paper previous-image RAM
+--------------------------
+
+On a supported single-plane monochrome panel, a driver can set
+``write_previous_ram_command`` to copy the exact transmitted image to previous-image
+RAM. ``refresh()`` waits for the panel update and then performs that copy, before
+the stop sequence can run. The driver must supply a nonempty stop sequence
+to commit the last RAM byte and a waveform suitable for its panel.
+
+This option does not select a waveform or implement lagged refresh. If a
+transfer fails, a full redraw is scheduled, but the driver may need to run
+its normal full-refresh waveform to reestablish the panel's state.
+
 .. automodule:: framebufferio
     :members:
 
