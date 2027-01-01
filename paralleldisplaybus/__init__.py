@@ -19,7 +19,9 @@ paralleldisplaybus for Blinka
 
 import time
 from contextlib import suppress
+from functools import partial
 from operator import index
+from struct import pack
 from typing import Optional, Sequence
 
 import microcontroller
@@ -34,6 +36,10 @@ from displayio._lifecycle import (
 
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
+
+
+# GPIO_V2_LINE_SET_VALUES_IOCTL in linux/gpio.h. Its payload is two uint64s.
+_SET_LINE_VALUES = 0xC010B40F
 
 
 def _gpio_line(pin):
@@ -136,22 +142,38 @@ class ParallelBus:
             chip, offsets[:9], offsets[9:]
         )
         try:
-            self._write_values = tuple(
-                {
-                    **{
-                        offset: self._high if byte & (1 << bit) else self._low
-                        for bit, offset in enumerate(offsets[:8])
-                    },
-                    self._wr: self._low,
-                }
-                for byte in range(256)
-            )
+            self._prepare_writes(offsets[:8])
             self._reset_if_present()
             allocate_display_bus(self)
         except BaseException:
             with suppress(Exception):
                 self._request.release()
             raise
+
+    def _prepare_writes(self, data_offsets):
+        # Other display buses can be imported on platforms without fcntl.
+        from fcntl import ioctl  # pylint: disable=import-outside-toplevel
+
+        masks = {offset: 1 << bit for bit, offset in enumerate(self._request.offsets)}
+        data_masks = tuple(masks[offset] for offset in data_offsets)
+        write_mask = masks[self._wr]
+        bus_mask = sum(data_masks) | write_mask
+
+        # Cache native GPIO payloads so each byte can skip offset and enum conversion.
+        self._write_values = tuple(
+            bytearray(
+                pack(
+                    "=QQ",
+                    sum(
+                        mask for bit, mask in enumerate(data_masks) if byte & (1 << bit)
+                    ),
+                    bus_mask,
+                )
+            )
+            for byte in range(256)
+        )
+        self._write_high = bytearray(pack("=QQ", write_mask, write_mask))
+        self._set_lines = partial(ioctl, self._request.fd, _SET_LINE_VALUES)
 
     def deinit(self) -> None:
         """Release the GPIO lines and any attached displays."""
@@ -201,15 +223,21 @@ class ParallelBus:
         request.set_value(
             self._dc, self._high if data_type == DISPLAY_DATA else self._low
         )
-        for byte in data:
-            self._write_pending = True
-            request.set_values(self._write_values[byte])
-            remaining_ns = self._last_write_ns + self._period_ns - time.monotonic_ns()
-            if remaining_ns > 0:
-                time.sleep(remaining_ns / 1_000_000_000)
-            request.set_value(self._wr, self._high)
-            self._last_write_ns = time.monotonic_ns()
+        set_lines = self._set_lines
+        write_values, write_high = self._write_values, self._write_high
+        last_write_ns, period_ns = self._last_write_ns, self._period_ns
+        self._write_pending = True
+        try:
+            for byte in data:
+                set_lines(write_values[byte])
+                remaining_ns = last_write_ns + period_ns - time.monotonic_ns()
+                if remaining_ns > 0:
+                    time.sleep(remaining_ns / 1_000_000_000)
+                set_lines(write_high)
+                last_write_ns = time.monotonic_ns()
             self._write_pending = False
+        finally:
+            self._last_write_ns = last_write_ns
 
     def _free(self) -> bool:
         return not self._selected

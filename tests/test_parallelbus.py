@@ -6,6 +6,7 @@
 
 import sys
 from enum import Enum
+from struct import unpack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -30,9 +31,25 @@ def _pin(offset, chip=2):
 class _Lines:
     def __init__(self):
         self.values = {}
+        self.fd = 42  # pylint: disable=invalid-name
+        self.offsets = ()
         self.updates = []
         self.latched = []
         self.release = Mock()
+
+    def ioctl(self, file_descriptor, command, buffer):
+        assert file_descriptor == self.fd
+        assert command == 0xC010B40F
+        bits, mask = unpack("=QQ", buffer)
+        assert mask >> len(self.offsets) == 0
+        self.set_values(
+            {
+                offset: _Value((bits >> bit) & 1)
+                for bit, offset in enumerate(self.offsets)
+                if mask & (1 << bit)
+            }
+        )
+        return 0
 
     def set_value(self, offset, value):
         self.set_values({offset: value})
@@ -64,7 +81,10 @@ class ParallelBusTests(fixtures._DisplayTestCase):
             LineSettings=SimpleNamespace,
             request_lines=self.request_lines,
         )
-        bindings = patch.dict(sys.modules, {"gpiod": gpiod, "gpiod.line": line})
+        fcntl = fixtures.stub_module("fcntl", ioctl=self.lines.ioctl)
+        bindings = patch.dict(
+            sys.modules, {"gpiod": gpiod, "gpiod.line": line, "fcntl": fcntl}
+        )
         bindings.start()
         self.addCleanup(bindings.stop)
 
@@ -76,6 +96,8 @@ class ParallelBusTests(fixtures._DisplayTestCase):
                 offsets = (offsets,)
             for offset in offsets:
                 self.lines.values[offset] = settings.output_value
+        # The kernel's request order, not the order of data pins, defines the bitmap.
+        self.lines.offsets = tuple(sorted(self.lines.values))
         return self.lines
 
     def _make_bus(self, **overrides):
@@ -157,15 +179,15 @@ class ParallelBusTests(fixtures._DisplayTestCase):
 
     def test_retry_after_write_failure(self):
         bus = self._make_bus()
-        set_value = self.lines.set_value
+        set_values = self.lines.set_values
         error = OSError("cannot raise WR")
 
-        def fail_pulse(offset, value):
-            if offset == _WR and value == _HIGH and self.lines.values[_CS] == _LOW:
+        def fail_pulse(values):
+            if values.get(_WR) == _HIGH and self.lines.values[_CS] == _LOW:
                 raise error
-            set_value(offset, value)
+            set_values(values)
 
-        with patch.object(self.lines, "set_value", side_effect=fail_pulse):
+        with patch.object(self.lines, "set_values", side_effect=fail_pulse):
             with self.assertRaises(OSError) as failure:
                 bus.send(0x36, b"\xff")
         self.assertIs(failure.exception, error)
