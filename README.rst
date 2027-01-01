@@ -54,10 +54,13 @@ To install in a virtual environment in your current project:
 Using multiple displays
 =======================
 
-Call ``displayio.release_displays()`` before setting up the displays. Blinka
-Displayio has no fixed limit on the number of displays or display buses.
+Blinka Displayio has no fixed limit on the number of displays or display buses.
 The default splash can belong to one display at a time. Assign each display
 its own root group.
+
+Call ``display.deinit()`` when you finish using an individual display.
+To release all displays and display buses in the current Python process,
+call ``displayio.release_displays()``.
 
 Use separate bitmap and palette objects for content that changes on each
 display. A refresh can consume the pending updates on a shared bitmap or

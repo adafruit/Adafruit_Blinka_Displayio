@@ -78,6 +78,11 @@ selection.
 The selection applies only to the current Python process. Blinka does not
 redirect the host console to the display or preserve it between processes.
 
+Releasing displays
+------------------
+
+.. autofunction:: displayio.release_displays
+
 .. automodule:: fontio
     :members:
 

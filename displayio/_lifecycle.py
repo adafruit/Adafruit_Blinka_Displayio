@@ -175,9 +175,11 @@ def deinit_display_bus(bus):
 
 @synchronized
 def release_displays() -> None:
-    """Release all registered displays and display buses so their pins can be reused.
+    """Release all registered displays and display buses in the current Python process.
 
-    Call this before initializing new displays if you need to release all existing ones.
+    CircuitPython 11.0.0 deprecated this function. Call the display's
+    ``deinit()`` method for individual cleanup. When a primary display is
+    selected, call ``supervisor.runtime.display.deinit()`` to release it.
     """
     cleanup_all(
         [

@@ -12,11 +12,9 @@ HDMI, DSI and parallel RGB panels, and the framebuffer drivers of SPI panels.
 
 .. code-block:: python
 
-    import displayio
     import framebufferio
     import linuxframebuffer
 
-    displayio.release_displays()
     framebuffer = linuxframebuffer.LinuxFramebuffer("/dev/fb0")
     display = framebufferio.FramebufferDisplay(framebuffer)
 
