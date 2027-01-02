@@ -40,6 +40,9 @@ classifiers = [
 ]
 dynamic = ["dependencies"]
 
+[project.optional-dependencies]
+live-repl = ["prompt_toolkit>=3.0,<4"]
+
 [tool.setuptools]
 py-modules = ["fontio", "terminalio", "tilepalettemapper"]
 packages = ["displayio", "vectorio", "paralleldisplaybus", "i2cdisplaybus", "fourwire", "busdisplay", "epaperdisplay",

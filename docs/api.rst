@@ -140,7 +140,15 @@ error appear on the display as well as in the host terminal. Type and
 edit commands in the host terminal. The screen updates at the display's
 configured rate, including the refresh interval set by an e-paper driver.
 
-Use end-of-input (Ctrl+D on Unix, Ctrl+Z followed by Enter on Windows) to
+For live input on LCDs and other fast displays, install the optional
+line editor with ``pip install "adafruit-blinka-displayio[live-repl]"`` and
+call ``interact(display, local=globals(), live_echo=True)``. The bottom row
+shows the current input and cursor as you type. Press Enter to add the
+line to the transcript. Live input still follows the display's refresh
+rate, so the default works well for e-paper.
+
+Use end-of-input (Ctrl+D for live input and on Unix, or Ctrl+Z followed
+by Enter in the default mode on Windows) to
 return to the setup script. The session restores the previous display
 group and refresh setting when it still owns them.
 

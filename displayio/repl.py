@@ -12,6 +12,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppres
 from . import _lifecycle
 from ._group import Group
 from ._palette import Palette
+from ._repl_live import _InputLine, _LiveReader
 from ._tilegrid import TileGrid
 
 _SESSION_LOCK = threading.Lock()
@@ -35,8 +36,9 @@ class _MirrorStream:
 
 
 class _SessionIO:
-    def __init__(self, terminal):
+    def __init__(self, terminal, live_reader):
         self._terminal = terminal
+        self._live_reader = live_reader
         self._read = input
         self._reading = threading.local()
 
@@ -50,6 +52,7 @@ class _SessionIO:
     def close(self):
         """Detach the display from any stream saved by the REPL code."""
         self._terminal = None
+        self._live_reader = None
 
     def mirror_stdout(self, text):
         """Mirror output and skip prompts already sent to the display."""
@@ -63,6 +66,11 @@ class _SessionIO:
     def read(self, prompt="", /):
         """Read a line with the host terminal and mirror it when submitted."""
         prompt = str(prompt)
+        if self._live_reader is not None:
+            line = self._live_reader.read(prompt)
+            self.mirror(self._live_reader.prompt_text + line + "\n")
+            return line
+
         self.mirror(prompt)
         self._reading.prompt = prompt
         try:
@@ -83,37 +91,42 @@ def _refresh_manual_display(display, group, stop):
             display._refresh()
 
 
-@contextmanager
-def _display_terminal(display):
+def _make_terminal(display, live_echo, auto_refresh):
     # The font depends on displayio through terminalio. Import after displayio loads.
     from terminalio import FONT, Terminal  # pylint: disable=import-outside-toplevel
 
+    tile_width, tile_height = FONT.get_bounding_box()
+    columns = display.width // tile_width
+    rows = display.height // tile_height - bool(live_echo)
+    if columns * rows < 2:
+        if live_echo:
+            raise ValueError("Display must fit a terminal and an extra input row")
+        raise ValueError("Display must fit at least two terminal characters")
+    palette = Palette(2)
+    palette[0], palette[1] = (0xFFFFFF, 0) if auto_refresh is None else (0, 0xFFFFFF)
+    grid = TileGrid(
+        FONT.bitmap,
+        pixel_shader=palette,
+        width=columns,
+        height=rows,
+        tile_width=tile_width,
+        tile_height=tile_height,
+    )
+    terminal = Terminal(grid, FONT)
+    group = Group()
+    group.append(grid)
+    edit_line = _InputLine(group, FONT, grid) if live_echo else None
+    return group, terminal, edit_line
+
+
+@contextmanager
+def _display_terminal(display, live_echo=False):
     # pylint: disable=protected-access
     with _lifecycle._lock:
         _lifecycle.check_active(display)
-        tile_width, tile_height = FONT.get_bounding_box()
-        columns = display.width // tile_width
-        rows = display.height // tile_height
-        if columns * rows < 2:
-            raise ValueError("Display must fit at least two terminal characters")
-
         previous_group = display.root_group
         auto_refresh = getattr(display, "auto_refresh", None)
-        palette = Palette(2)
-        palette[0], palette[1] = (
-            (0xFFFFFF, 0) if auto_refresh is None else (0, 0xFFFFFF)
-        )
-        grid = TileGrid(
-            FONT.bitmap,
-            pixel_shader=palette,
-            width=columns,
-            height=rows,
-            tile_width=tile_width,
-            tile_height=tile_height,
-        )
-        terminal = Terminal(grid, FONT)
-        group = Group()
-        group.append(grid)
+        group, terminal, edit_line = _make_terminal(display, live_echo, auto_refresh)
         display.root_group = group
 
     stop = threading.Event()
@@ -126,7 +139,7 @@ def _display_terminal(display):
             worker.start()
         elif auto_refresh is False:
             display.auto_refresh = True
-        yield terminal
+        yield terminal, edit_line
     finally:
         stop.set()
         if worker is not None and worker.is_alive():
@@ -141,13 +154,17 @@ def _display_terminal(display):
                     display.auto_refresh = False
 
 
-def interact(display=None, *, local=None, banner=None):
+def interact(display=None, *, local=None, banner=None, live_echo=False):
     """Run an interactive Python session with its text mirrored to a display.
 
     If display is omitted, use the primary display in this process.
     Input and line editing take place in the host terminal. The display
     shows prompts, submitted lines, stdout, and stderr. Pass ``local=globals()``
     in a setup script to make its objects available at the prompt.
+
+    Pass ``live_echo=True`` to see pending input and the cursor in an extra
+    display row as you type. This requires the ``live-repl`` extra and a host
+    terminal. Updates follow the display's refresh rate.
 
     At end of input, restore the host streams and the display's previous group.
     """
@@ -160,14 +177,16 @@ def interact(display=None, *, local=None, banner=None):
         if display is None:
             raise RuntimeError("Pass a display or select a primary display first")
 
-        # code.interact() loads readline only when readfunc is omitted.
-        with suppress(ImportError):
-            import readline  # pylint: disable=import-outside-toplevel,unused-import
+        if not live_echo:
+            # code.interact() loads readline only when readfunc is omitted.
+            with suppress(ImportError):
+                import readline  # pylint: disable=import-outside-toplevel,unused-import
 
         if local is None:
             local = {"__name__": "__console__", "__doc__": None, "display": display}
-        with _display_terminal(display) as terminal:
-            session = _SessionIO(terminal)
+        with _display_terminal(display, live_echo) as (terminal, edit_line):
+            live_reader = _LiveReader(edit_line) if edit_line is not None else None
+            session = _SessionIO(terminal, live_reader)
             read = session.read
             local.setdefault("input", read)
             prompt_names = ("ps1", "ps2")
