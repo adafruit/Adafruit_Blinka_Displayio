@@ -145,6 +145,52 @@ class TerminalTests(fixtures._DisplayTestCase):  # pylint: disable=protected-acc
         self.assertTrue(display.refresh())
         self._assert_frame(backing, "ABC", "DE ")
 
+    def test_aligned_tile_rows(self):
+        bitmap = self.displayio.Bitmap(24, 2, 2)
+        for y in range(2):
+            for x in range(bitmap.width):
+                bitmap[x, y] = int((x + 2 * y) % 5 in (0, 2))
+        grid = self._grid(12, 2, bitmap=bitmap, tile_width=6, default_tile=0)
+        backing = fixtures.FakeFramebuffer(width=72, height=4)
+        display = self.framebufferio.FramebufferDisplay(backing, auto_refresh=False)
+        display.root_group = self.displayio.Group()
+        display.root_group.append(grid)
+        for y in range(grid.height):
+            for x in range(grid.width):
+                grid[x, y] = (x + y) % 4
+        # Both axes wrap, and some pixels were already drawn by a higher layer.
+        grid._set_top_left(3, 1)
+        grid.pixel_shader.make_transparent(0)
+
+        core = display._core
+
+        def render():
+            count = core.area.size()
+            pixels = memoryview(bytearray(count * 2)).cast("I")
+            mask = memoryview(bytearray((count // 32 + 1) * 4)).cast("I")
+            pixels.cast("B").cast("H")[0] = 0x07E0
+            mask[0] = 1
+            self.assertFalse(core.fill_area(core.area, mask, pixels))
+            return bytes(pixels), bytes(mask)
+
+        tilegrid = importlib.import_module("displayio._tilegrid")
+        with patch.object(
+            tilegrid, "_aligned_tile_rows", wraps=tilegrid._aligned_tile_rows
+        ) as aligned:
+            before = render()
+            bitmap[0, 0] = 0
+            after = render()
+            if sys.byteorder == "little":
+                self.assertEqual(aligned.call_count, 2)
+
+        bitmap[0, 0] = 1
+        with patch.object(tilegrid, "_can_fill_pixels", return_value=False):
+            self.assertEqual(render(), before)
+            bitmap[0, 0] = 0
+            self.assertEqual(render(), after)
+        self.assertNotEqual(before[0], after[0])
+        self.assertNotEqual(before[1], after[1])
+
     def test_cursor_controls_and_bytes(self):
         grid = self._grid(7, 3)
         terminal = self.terminalio.Terminal(grid, self.font)

@@ -22,6 +22,7 @@ displayio for Blinka
 import struct
 import sys
 from array import array
+from functools import lru_cache, partial
 from typing import Union, Optional, Tuple
 from circuitpython_typing import WriteableBuffer
 from ._bitmap import Bitmap, _PACKED_SHIFT_XOR
@@ -80,11 +81,21 @@ def _fill_pixels(buffer, mask, colors, opaque, geometry, tilegrid, bitmap) -> bo
     # pylint: disable=protected-access
     # Read once: another thread may remove the TileGrid from its group meanwhile
     scale = tilegrid._absolute_transform.scale
-    if _lines_pay_off(geometry, tilegrid, scale) and _can_fill_lines(
+    start_x, end_x, start_y, end_y = geometry[5:]
+    tile_width = tilegrid._tile_width
+    # A long run of complete, unscaled tiles can reuse decoded bitmap rows.
+    # Keep the pixel loop for small updates such as an individual glyph.
+    aligned = (
+        scale == 1
+        and end_x - start_x >= max(48, 8 * tile_width)
+        and end_y - start_y >= tilegrid._tile_height
+        and start_x % tile_width == end_x % tile_width == 0
+    )
+    if (aligned or _lines_pay_off(geometry, tilegrid, scale)) and _can_fill_lines(
         buffer, mask, bitmap, geometry
     ):
         return _fill_lines(
-            buffer, mask, colors, opaque, geometry, tilegrid, bitmap, scale
+            buffer, mask, colors, opaque, geometry, tilegrid, bitmap, scale, aligned
         )
     return _fill_pixels_loop(
         buffer, mask, colors, opaque, geometry, tilegrid, bitmap, scale
@@ -228,8 +239,39 @@ def _row_values(
     return values[:1] * head + bytes(scaled) + values[-1:] * tail
 
 
+def _aligned_tile_rows(tilegrid, bitmap, start_x, end_x):
+    """Read complete unscaled tiles, decoding repeated tile rows once per fill."""
+    # pylint: disable=protected-access
+    tile_width = tilegrid._tile_width
+    tile_height = tilegrid._tile_height
+    grid_width = tilegrid._width_in_tiles
+    atlas_width = tilegrid._bitmap_width_in_tiles
+    first = (start_x // tile_width + tilegrid._top_left_x) % grid_width
+    last = first + (end_x - start_x) // tile_width
+
+    @lru_cache(maxsize=4096)
+    def tile_row(y, tile):
+        return _bitmap_values(
+            bitmap,
+            (tile % atlas_width) * tile_width,
+            (tile // atlas_width) * tile_height + y,
+            tile_width,
+        )
+
+    def read(local_y):
+        row, y = divmod(local_y, tile_height)
+        offset = ((row + tilegrid._top_left_y) % tilegrid._height_in_tiles) * grid_width
+        tiles = tilegrid._tiles
+        span = tiles[offset + first : offset + min(last, grid_width)]
+        if last > grid_width:
+            span += tiles[offset : offset + last - grid_width]
+        return b"".join(map(partial(tile_row, y), span))
+
+    return read
+
+
 def _fill_lines(
-    buffer, mask, colors, opaque, geometry, tilegrid, bitmap, scale: int
+    buffer, mask, colors, opaque, geometry, tilegrid, bitmap, scale: int, aligned: bool
 ) -> bool:
     # pylint: disable=too-many-arguments, too-many-locals, too-many-branches
     # pylint: disable=too-many-statements, protected-access
@@ -244,13 +286,19 @@ def _fill_lines(
     # The values of the rows, each row read once even when scaled
     row_cache = {}
 
-    def row_values(y):
+    def scaled_row_values(y):
         local_y = y // scale
         values = row_cache.get(local_y)
         if values is None:
             values = _row_values(tilegrid, bitmap, scale, local_y, start_x, end_x)
             row_cache[local_y] = values
         return values
+
+    row_values = (
+        _aligned_tile_rows(tilegrid, bitmap, start_x, end_x)
+        if aligned
+        else scaled_row_values
+    )
 
     # Lines of the buffer: the offset of their first pixel in buffer order, their
     # length, and their values, or the row and its direction for those read
