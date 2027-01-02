@@ -121,6 +121,31 @@ CircuitPython's VT100 controls for positioning, erasing, scrolling, and
 palette colors. Color changes affect the whole scroll area's palette, not
 individual characters. An optional separate status bar displays OSC 0 titles.
 
+Mirroring a Python REPL
+-----------------------
+
+Call :func:`displayio.repl.interact` from the script that initializes your
+display, with the display object and the script's namespace.
+
+.. code-block:: python
+
+    from displayio.repl import interact
+
+    # Configure your display before starting the REPL.
+    interact(display, local=globals())
+
+Omit the display argument to use the current primary display. Prompts,
+submitted lines, and Python text written to standard output and standard
+error appear on the display as well as in the host terminal. Type and
+edit commands in the host terminal. The screen updates at the display's
+configured rate, including the refresh interval set by an e-paper driver.
+
+Use end-of-input (Ctrl+D on Unix, Ctrl+Z followed by Enter on Windows) to
+return to the setup script. The session restores the previous display
+group and refresh setting when it still owns them.
+
+.. autofunction:: displayio.repl.interact
+
 .. automodule:: paralleldisplaybus
     :members:
 
