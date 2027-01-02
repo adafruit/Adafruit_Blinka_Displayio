@@ -48,11 +48,15 @@ from displayio._constants import (
     DELAY,
 )
 
+from ._lagged import (
+    BUSY_ASSERT_SECONDS as _BUSY_ASSERT_SECONDS,
+    BUSY_TIMEOUT_SECONDS as _BUSY_TIMEOUT_SECONDS,
+    _LaggedRefresh,
+)
+
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_Blinka_displayio.git"
 
-_BUSY_ASSERT_SECONDS = 0.002
-_BUSY_TIMEOUT_SECONDS = 30
 _FrameData = list[tuple[Area, list[bytes]]]
 
 
@@ -75,6 +79,27 @@ def _previous_command(command, *, current, stop, monochrome, window_pair, refres
     if not isfinite(refresh_time * 1000) or refresh_time < 0:
         raise ValueError("refresh_time must be finite and nonnegative")
     return command
+
+
+def _lag_options(
+    count, sequence, *, busy_pin, previous_command, column_command, row_command
+):
+    count = index(count)
+    if not 0 <= count <= 32:
+        raise ValueError("lag_frames must be between 0 and 32")
+    if sequence is not None:
+        sequence = bytes(memoryview(sequence))
+    if count:
+        for name, missing in (
+            ("busy_pin", busy_pin is None),
+            ("clean_sequence", not sequence),
+            ("write_previous_ram_command", previous_command == NO_COMMAND),
+            ("set_column_window_command", column_command == NO_COMMAND),
+            ("set_row_window_command", row_command == NO_COMMAND),
+        ):
+            if missing:
+                raise ValueError(f"Lagged refresh requires {name}")
+    return count, sequence
 
 
 class EPaperDisplay:
@@ -111,6 +136,8 @@ class EPaperDisplay:
         write_color_ram_command: Optional[int] = None,
         color_bits_inverted: bool = False,
         write_previous_ram_command: Optional[int] = None,
+        lag_frames: int = 0,
+        clean_sequence: Optional[ReadableBuffer] = None,
         highlight_color: int = 0x000000,
         highlight_color2: int = 0x000000,
         refresh_display_command: Union[int, ReadableBuffer],
@@ -126,7 +153,7 @@ class EPaperDisplay:
         start_up_time: float = 0,
         address_little_endian: bool = False,
     ) -> None:
-        # pylint: disable=too-many-locals
+        # pylint: disable=too-many-locals,too-many-branches
         """Create a EPaperDisplay object on the given display bus (`fourwire.FourWire` or
         `paralleldisplaybus.ParallelBus`).
 
@@ -168,10 +195,14 @@ class EPaperDisplay:
         :param bool color_bits_inverted: True if 0 bits are used to show the color. Otherwise, 1
             means to show color.
         :param int write_previous_ram_command: On a supported single-plane monochrome panel,
-            copy the transmitted image into previous-image RAM after an update. This makes
-            ``refresh()`` wait for the panel. Requires a nonempty ``stop_sequence`` to commit
-            the last RAM byte and a panel-specific, balanced waveform; this option does not
-            change the waveform or enable lagged updates.
+            set the command for writing the comparison image. With ``lag_frames=0``,
+            ``refresh()`` waits for the update and copies the transmitted image to this RAM.
+            Requires a nonempty ``stop_sequence``.
+        :param int lag_frames: Number of frames in the reference history (0 to 32). Positive
+            values enable differential updates on supported SSD168x monochrome panels and
+            require BUSY, both window commands and a driver-supplied balanced waveform.
+        :param ~circuitpython_typing.ReadableBuffer clean_sequence: Commands for a full
+            refresh with both image RAM planes white. Required for lagged updates.
         :param int highlight_color: RGB888 of source color to highlight with third ePaper color.
         :param int highlight_color2: RGB888 of source color to highlight with the fourth
             ePaper color. Requires both highlights and a single packed two-bit RAM
@@ -237,6 +268,15 @@ class EPaperDisplay:
             raise ValueError("Spectra 6 does not use highlight colors")
         if (fourcolor or spectra6) and not window_pair:
             raise ValueError("Specify both window commands or omit both")
+
+        lag_frames, clean_sequence = _lag_options(
+            lag_frames,
+            clean_sequence,
+            busy_pin=busy_pin,
+            previous_command=previous_command,
+            column_command=column_command,
+            row_command=row_command,
+        )
 
         if rotation % 90 != 0:
             raise ValueError("Display rotation must be in 90 degree increments")
@@ -309,12 +349,17 @@ class EPaperDisplay:
         )
         self._grayscale = grayscale
 
-        self._start_sequence = start_sequence
+        self._start_sequence = (
+            bytes(memoryview(start_sequence)) if lag_frames else start_sequence
+        )
         self._start_up_time = start_up_time
         self._stop_sequence = stop_sequence
         self._refresh_sequence = refresh_sequence
         self._busy = None
         self._two_byte_sequence_length = two_byte_sequence_length
+        self._lag = (
+            _LaggedRefresh(self, lag_frames, clean_sequence) if lag_frames else None
+        )
         if busy_pin is not None:
             self._busy = DigitalInOut(busy_pin)
             self._busy.switch_to_input()
@@ -326,6 +371,8 @@ class EPaperDisplay:
             """TODO: Clear"""
 
         allocate_display(self)
+        if self._lag is not None:
+            self._lag.register_exit_cleanup()
 
     @staticmethod
     def show(_group: Group) -> None:  # pylint: disable=missing-function-docstring
@@ -353,8 +400,14 @@ class EPaperDisplay:
         """
         new_start = bytearray(start_sequence)
         milliseconds_per_frame = seconds_per_frame * 1000
-        if refresh_sequence is not None:
-            self._refresh_sequence = bytearray(memoryview(refresh_sequence))
+        new_refresh = (
+            self._refresh_sequence
+            if refresh_sequence is None
+            else bytearray(memoryview(refresh_sequence))
+        )
+        if self._lag is not None:
+            self._lag.change_mode()
+        self._refresh_sequence = new_refresh
         self._start_sequence = new_start
         self._milliseconds_per_frame = milliseconds_per_frame
 
@@ -363,35 +416,54 @@ class EPaperDisplay:
         """Refreshes the display immediately or raises an exception if too soon. Use
         ``time.sleep(display.time_to_refresh)`` to sleep until a refresh can occur.
 
-        With ``write_previous_ram_command``, this waits for the update and copies
-        the transmitted pixels to previous-image RAM before returning.
+        With ``lag_frames=0`` and ``write_previous_ram_command``, this waits for the update
+        and copies the transmitted pixels to previous-image RAM. In lagged mode the
+        update continues after this call returns. Poll ``busy`` before each refresh.
+        After the scene stops changing, call ``refresh()`` once per lag frame to finish
+        driving those pixels.
         """
         if not self._refresh():
             raise RuntimeError("Refresh too soon")
 
+    @requires_active
+    def clean(self, frames: int = 8, *, full: bool = False) -> None:
+        """Settle a lagged display to white and remove ghosting with a balanced wipe.
+
+        Each direction of the wipe uses ``frames`` updates. Use ``full=True`` to
+        also run the driver's full refresh sequence. The next refresh redraws
+        the scene.
+        """
+        if self._lag is None:
+            raise RuntimeError("Invalid state")
+        frames = index(frames)
+        if not 0 <= frames <= 255:
+            raise ValueError("frames must be between 0 and 255")
+        self._lag.clean(frames, full)
+
     def _refresh(self) -> bool:
         if (
-            self._refreshing
+            self._lag is None
+            and self._refreshing
             and not self._previous_pending
             and self._refresh_ready_to_stop()
         ):
             self._complete_refresh(wait_for_bus=False)
-        if self._refreshing:
+        if self._refreshing or (
+            self._lag is not None
+            and (self._core.refresh_in_progress or self._lag.busy())
+        ):
             return False
-        if self._core.current_group is None:
+        has_group = self._core.current_group is not None
+        if not has_group and (self._lag is None or not self._lag.started):
             return True
-        # Refresh at seconds per frame rate
-        if self.time_to_refresh > 0:
+        if (has_group and self.time_to_refresh > 0) or not self._core.bus_free():
             return False
 
-        if not self._core.bus_free():
-            # Can't acquire display bus; skip updating this display. Try next display
-            return False
-
-        areas_to_refresh = self._get_refresh_areas()
-        if not areas_to_refresh:
+        areas_to_refresh = self._get_refresh_areas() if has_group else []
+        if self._lag is not None:
+            self._lag.refresh(areas_to_refresh)
             return True
-        return self._run_refresh(areas_to_refresh)
+        return not areas_to_refresh or self._run_refresh(areas_to_refresh)
 
     def _run_refresh(self, areas_to_refresh: list[Area]) -> bool:
         """Send a frame, leaving it dirty for retry if a write fails."""
@@ -482,7 +554,11 @@ class EPaperDisplay:
         refreshing = self._refreshing
         self._ticks_disabled = True
         self._refreshing = False
-        actions = [self._stop_refresh_for_release] if refreshing else []
+        actions = []
+        if self._lag is not None:
+            actions.append(self._lag.release)
+        elif refreshing:
+            actions.append(self._stop_refresh_for_release)
         actions.append(self._core.release_display_core)
         if self._busy is not None:
             actions.append(self._busy.deinit)
@@ -498,7 +574,7 @@ class EPaperDisplay:
         if not hasattr(self, "_core"):
             return
 
-        if self._ticks_disabled or self._previous_pending:
+        if self._lag is not None or self._ticks_disabled or self._previous_pending:
             return
 
         if self._refreshing and self._refresh_ready_to_stop():
@@ -533,7 +609,6 @@ class EPaperDisplay:
         subrectangles = 1
         rows_per_buffer = clipped.height()
         pixels_per_word = 32 // self._core.colorspace.depth
-        pixels_per_buffer = clipped.size()
 
         # We should have lots of memory
         buffer_size = clipped.size() // pixels_per_word
@@ -545,12 +620,7 @@ class EPaperDisplay:
             subrectangles = clipped.height() // rows_per_buffer
             if clipped.height() % rows_per_buffer != 0:
                 subrectangles += 1
-            pixels_per_buffer = rows_per_buffer * clipped.width()
-            buffer_size = pixels_per_buffer // pixels_per_word
-            if pixels_per_buffer % pixels_per_word:
-                buffer_size += 1
 
-        mask_length = (pixels_per_buffer // 32) + 1  # 1 bit per pixel + 1
         chunks = [] if previous is not None else None
 
         passes = 1
@@ -576,36 +646,7 @@ class EPaperDisplay:
                     subrectangle.y2 = subrectangle.y1 + remaining_rows
                 remaining_rows -= rows_per_buffer
 
-                subrectangle_size_bytes = subrectangle.size() // (
-                    8 // self._core.colorspace.depth
-                )
-
-                buffer = memoryview(bytearray([0] * (buffer_size * 4))).cast("I")
-                mask = memoryview(bytearray([0] * (mask_length * 4))).cast("I")
-
-                if not self._acep and not self._core.colorspace.fourcolor:
-                    self._core.colorspace.grayscale = True
-                    self._core.colorspace.grayscale_bit = 7
-                if pass_index == 1:
-                    if self._grayscale:  # 4-color grayscale
-                        self._core.colorspace.grayscale_bit = 6
-                        self._core.fill_area(subrectangle, mask, buffer)
-                    elif self._core.colorspace.tricolor:
-                        self._core.colorspace.grayscale = False
-                        self._core.fill_area(subrectangle, mask, buffer)
-                    elif self._acep:
-                        self._core.fill_area(subrectangle, mask, buffer)
-                else:
-                    self._core.fill_area(subrectangle, mask, buffer)
-
-                # Invert it all
-                if (pass_index == 1 and self._color_bits_inverted) or (
-                    pass_index == 0 and self._black_bits_inverted
-                ):
-                    for i in range(buffer_size):
-                        buffer[i] ^= 0xFFFFFFFF
-
-                data = buffer.tobytes()[:subrectangle_size_bytes]
+                data = self._render_ram(subrectangle, pass_index)
                 if not self._send_ram_data(data):
                     return False
                 if chunks is not None:
@@ -613,6 +654,35 @@ class EPaperDisplay:
         if previous is not None:
             previous.append((clipped, chunks))
         return True
+
+    def _render_ram(self, area: Area, pass_index: int) -> bytes:
+        colorspace = self._core.colorspace
+        pixels = area.size()
+        buffer = memoryview(
+            bytearray(((pixels * colorspace.depth + 31) // 32) * 4)
+        ).cast("I")
+        mask = memoryview(bytearray(((pixels // 32) + 1) * 4)).cast("I")
+        if not self._acep and not colorspace.fourcolor:
+            colorspace.grayscale = True
+            colorspace.grayscale_bit = 7
+        if pass_index == 0:
+            self._core.fill_area(area, mask, buffer)
+        elif self._grayscale:
+            colorspace.grayscale_bit = 6
+            self._core.fill_area(area, mask, buffer)
+        elif colorspace.tricolor:
+            colorspace.grayscale = False
+            self._core.fill_area(area, mask, buffer)
+        elif self._acep:
+            self._core.fill_area(area, mask, buffer)
+
+        inverted = (
+            self._color_bits_inverted if pass_index else self._black_bits_inverted
+        )
+        if inverted:
+            for offset, word in enumerate(buffer):
+                buffer[offset] = word ^ 0xFFFFFFFF
+        return buffer.tobytes()[: pixels // (8 // colorspace.depth)]
 
     def _begin_ram_write(self, area: Area, command: int) -> bool:
         if (
@@ -643,21 +713,23 @@ class EPaperDisplay:
         track_stop=False,
     ) -> int:
         i = start
+        header_size = 3 if self._two_byte_sequence_length else 2
         while i < len(sequence):
             command = sequence[i]
             data_size = sequence[i + 1]
             delay = (data_size & DELAY) != 0
             data_size &= ~DELAY
-            data = sequence[i + 2 : i + 2 + data_size]
             if self._two_byte_sequence_length:
-                data_size = ((data_size & ~DELAY) << 8) + sequence[i + 2]
-                data = sequence[i + 3 : i + 3 + data_size]
+                data_size = (data_size << 8) + sequence[i + 2]
+            data = sequence[i + header_size : i + header_size + data_size]
 
             with self._core.transaction(timeout=1 if wait_for_bus else 0) as acquired:
                 if not acquired:
                     if wait_for_bus:
                         raise RuntimeError("Could not acquire the e-paper display bus")
                     return i
+                if should_wait_for_busy and self._lag is not None:
+                    self._lag.note_command()
                 self._core.send(
                     DISPLAY_COMMAND, CHIP_SELECT_TOGGLE_EVERY_BYTE, bytes([command])
                 )
@@ -665,14 +737,11 @@ class EPaperDisplay:
                     self._core.send(DISPLAY_DATA, CHIP_SELECT_UNTOUCHED, bytes(data))
             delay_time_ms = 0
             if delay:
-                header_size = 3 if self._two_byte_sequence_length else 2
                 delay_time_ms = sequence[i + header_size + data_size]
                 data_size += 1
                 if delay_time_ms == 255:
                     delay_time_ms = 500
-            i += 2 + data_size
-            if self._two_byte_sequence_length:
-                i += 1
+            i += header_size + data_size
             delay_seconds = delay_time_ms / 1000
             if track_stop:
                 # A STOP command can assert BUSY as the panel goes to sleep.
@@ -683,7 +752,10 @@ class EPaperDisplay:
                 )
             time.sleep(delay_seconds)
             if should_wait_for_busy:
-                self._wait_for_busy()
+                if self._lag is None:
+                    self._wait_for_busy()
+                else:
+                    self._lag.wait_after_command()
         return i
 
     def _start_refresh(self) -> None:
@@ -802,6 +874,8 @@ class EPaperDisplay:
         if transposed != will_transposed:
             self._core.width, self._core.height = self._core.height, self._core.width
         self._core.set_rotation(value)
+        if self._lag is not None:
+            self._core.full_refresh = True
         if self._core.current_group is not None:
             self._core.current_group._update_transform(  # pylint: disable=protected-access
                 self._core.transform
@@ -827,7 +901,7 @@ class EPaperDisplay:
     def busy(self) -> bool:
         """True when the display is refreshing. This uses the ``busy_pin`` when available or the
         ``refresh_time`` otherwise."""
-        return self._refreshing
+        return self._refreshing if self._lag is None else self._lag.busy()
 
     @property
     @requires_active
