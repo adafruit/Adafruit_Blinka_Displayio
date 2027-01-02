@@ -157,15 +157,34 @@ or deinitialize a supplied object.
 E-paper previous-image RAM
 --------------------------
 
-On a supported single-plane monochrome panel, a driver can set
-``write_previous_ram_command`` to copy the exact transmitted image to previous-image
-RAM. ``refresh()`` waits for the panel update and then performs that copy, before
-the stop sequence can run. The driver must supply a nonempty stop sequence
-to commit the last RAM byte and a waveform suitable for its panel.
+When ``lag_frames=0``, ``write_previous_ram_command`` copies the transmitted
+image to previous-image RAM after the panel update. ``refresh()`` waits
+for that copy before returning. The display needs a nonempty stop sequence
+to commit the last RAM byte.
 
-This option does not select a waveform or implement lagged refresh. If a
-transfer fails, a full redraw is scheduled, but the driver may need to run
-its normal full-refresh waveform to reestablish the panel's state.
+Lagged e-paper refresh
+----------------------
+
+Supported monochrome SSD168x drivers can set ``lag_frames`` from 1 to 32
+to update against the image from that many refreshes ago. The driver must
+configure BUSY, the RAM window commands, ``write_previous_ram_command``,
+and nonempty ``clean_sequence`` and ``stop_sequence`` buffers. The start
+sequence must initialize a balanced fast waveform for the specific panel
+and be safe to run before image RAM has been initialized.
+
+After the first refresh initializes and cleans the panel, ``refresh()``
+returns while the panel updates. Poll ``busy`` before calling it again.
+Call ``refresh()`` another ``lag_frames`` times after a scene change to
+finish driving the changed pixels.
+
+``clean()`` settles the panel to white and performs a balanced wipe.
+Use ``clean(frames=0, full=True)`` for a full clean without the wipe.
+``deinit()`` runs a full clean before putting the panel to sleep. Blinka
+also attempts that cleanup on normal Python exit.
+
+Use a waveform tested on the exact panel revision. CircuitPython notes
+that these update rates can exceed the panel maker's specifications and
+that long-term wear is unknown.
 
 .. automodule:: framebufferio
     :members:
